@@ -1,2 +1,73 @@
-/venv
-*/wandb
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Environments
+/venv/
+.env
+.venv
+env/
+venv.bak/
+ENV/
+
+# Distribution / packaging
+.Python
+build/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# PyInstaller
+*.manifest
+*.spec
+
+# Pytest
+.pytest_cache/
+.coverage
+.coverage.*_.*
+htmlcov/
+.tox/
+
+# Jupyter Notebook
+.ipynb_checkpoints
+
+# VS Code
+.vscode/
+
+# PyCharm
+.idea/
+
+# SUMO/Script generated files
+*.log
+*.csv
+*.png
+*.pdf
+render.txt
+
+# Specific files from project (if they are purely generated)
+# baseline_demand.csv  # You might want to commit this if it's a reference
+# baseline_demand_plot.png # You might want to commit this if it's a reference
+# mermaid-diagram-*.png
+# Figure_1.pdf
+
+# W&B
+/wandb/ # Ensure root level wandb is ignored
+wandb/
+run-*/
+latest-run/
+
+# OS-specific
+.DS_Store
+Thumbs.db

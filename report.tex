@@ -1,0 +1,109 @@
+%  This LaTeX template is based on T.J. Hitchman's work which is itself based on Dana Ernst's template.
+%
+% --------------------------------------------------------------
+% Skip this stuff, and head down to where it says "Start here"
+% --------------------------------------------------------------
+
+\documentclass[12pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amsthm,amssymb}
+\usepackage{graphicx}
+\usepackage{fancyhdr} % For custom headers and footers
+\usepackage{minted}
+\usepackage{tikz}
+\usepackage{hyperref}
+\usepackage[style=numeric]{biblatex}
+\usepackage{amsmath}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{subcaption}
+\usetikzlibrary{arrows.meta, positioning, shapes.geometric}
+\addbibresource{references.bib}
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue,
+  citecolor=blue,
+  urlcolor=blue,
+}
+
+\begin{document}
+
+% --------------------------------------------------------------
+%
+%                         Start here
+%
+% --------------------------------------------------------------
+
+\title{Reinforcement Learning for Motorway Demand Management} % replace with the problem you are writing up
+\author{Delmas Emile} % replace with your name
+\date{}
+\maketitle
+\textbf{Initial Summary of the Project:}
+This project will investigate the use of reinforcement learning to develop a highway journey booking system incorporating a \textbf{dynamic pricing} strategy to allow traffic demand to be shaped in ways that will improve traffic efficiency and enhance sustainability by \textbf{reducing emissions} and \textbf{fuel consumption}. The goal will be to evaluate the potential benefit of the resulting system in the context of a simulation of a specific road (likely, Dublin's M50).
+
+\section{Motorway Demand Management}
+
+\subsection{Problem Statement}
+
+The M50 is a motorway in Dublin, Ireland, and is the busiest road in the country. It is a key piece of infrastructure for the city, and it is essential that it operates efficiently. The M50 is a \textbf{toll road}, and the tolls are used to manage demand. The tolls are fixed, and the price does not change based on the time of day or the level of congestion. This project will investigate the use of \textbf{reinforcement learning} to develop a \textbf{dynamic pricing} strategy for the M50.
+
+\subsection{Objectives}
+
+The primary objective of this project is to develop a dynamic pricing strategy for the M50 that will improve traffic efficiency and reduce emissions and fuel consumption. The goal is to use reinforcement learning to develop a pricing strategy that will encourage drivers to travel at times when the road is less congested. The project will involve the following steps:
+
+\begin{itemize}
+    \item Adapt the existing simulation of the M50 to incorporate a reinforcement learning agent that will learn a pricing strategy.
+    \item Develop a reward function that will encourage the reinforcement learning agent to learn a pricing strategy that improves traffic efficiency and reduces emissions and fuel consumption.
+    \item Adapt the already implemented \textbf{PPO} algorithm to train the reinforcement learning agent and evaluate the performance of the resulting pricing strategy in the simulation.
+    \item Train the reinforcement learning agent and evaluate the performance of the resulting pricing strategy in the simulation.
+    \item Analyze the results and assess the potential benefits of the dynamic pricing strategy for the M50.
+\end{itemize}
+
+\subsection{Problem characteristics}
+
+Our problem will focus on the following characteristics:
+
+\begin{itemize}
+    \item \textbf{Demand}: The demand for travel on the M50 is variable and depends on factors such as the time of day, the day of the week, and the weather. The goal of the dynamic pricing strategy is to shape demand in ways that will improve traffic efficiency and reduce emissions and fuel consumption.
+    \item \textbf{Supply}: The supply of travel on the M50 is fixed and depends on factors such as the number of lanes and the speed limit. The goal of the dynamic pricing strategy is to manage demand in ways that will optimize the use of the available supply.
+    \item \textbf{Congestion}: Congestion on the M50 is a significant problem that can lead to delays, increased fuel consumption, and higher emissions. The goal of the dynamic pricing strategy is to reduce congestion by encouraging drivers to travel at times when the road is less congested.
+    \item \textbf{Emissions}: Emissions from vehicles on the M50 contribute to air pollution and climate change. The goal of the dynamic pricing strategy is to reduce emissions by encouraging drivers to travel at times when the road is less congested.
+    \item \textbf{Time}: The time of day is an important factor that influences demand for travel on the M50. The goal of the dynamic pricing strategy is to shape demand in ways that will improve traffic efficiency and reduce emissions and fuel consumption.
+\end{itemize}
+
+
+\subsection{Reinforcement Learning}
+
+\begin{figure}[H]
+  \centering
+  \begin{tikzpicture}[
+      node distance=2cm,
+      agent/.style={rectangle, draw, minimum width=2cm, minimum height=1cm, align=center},
+      env/.style={rectangle, draw, minimum width=2cm, minimum height=1cm, align=center},
+      arrow/.style={-{Latex[length=2mm,width=2mm]}}
+  ]
+
+      % Nodes
+      \node[agent] (agent) {Agent};
+      \node[env, right=of agent] (environment) {Environment};
+
+      % Arrows
+      \draw[arrow] (agent) -- node[above] {Action} (environment);
+      \draw[arrow] (environment.south) -- ++(0,-0.5) -| node[below, pos=0.25] {state} (agent.south);
+      \draw[arrow] (environment.north) -- ++(0,0.5) -| node[above, pos=0.25] {Reward} (agent.north);
+
+  \end{tikzpicture}
+  \end{figure}
+
+Let's define our problem as a RL problem.
+We have the following elements :
+\begin{itemize}
+    \item \textbf{Agent}: The agent is the reinforcement learning agent that will learn a pricing strategy for the M50.
+    \item \textbf{Environment}: The environment is the simulation of the M50 that the agent will interact with. The M50 will be simulated using a traffic simulation model and the agent won't have access directly to the simulation but will interact with it through the reward function.
+    \item \textbf{State}: The state is the current state of the M50, including factors such as the time of day, the day of the week, the weather, the level of congestion, and the emissions and fuel consumption of vehicles.
+    \item \textbf{Action}: The action is the pricing strategy that the agent will learn, including factors such as the toll amount and the time of day when the toll is in effect.
+    \item \textbf{Reward}: The reward is the feedback that the agent receives from the environment, based on the pricing strategy that it learns. The reward function will encourage the agent to learn a pricing strategy that improves traffic efficiency and reduces emissions and fuel consumption.
+\end{itemize}
+
+\end{document}
