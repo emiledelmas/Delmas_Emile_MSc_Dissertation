@@ -508,7 +508,7 @@ class PPO:
 
         action_shape = env.action_space.shape
         # Run the policy for T timestep
-        for i in range(self.memory_size):
+        for _ in range(self.memory_size):
             with torch.no_grad():
                 obs_tensor = torch.tensor(
                     self._last_obs, dtype=torch.float32, device=self.device
@@ -804,7 +804,7 @@ def main(debug=False, experiment_name="SumoDynamicToll_PPO_Debug"):
         gamma = 0.99
         lamb = 0.95
         eps_clip = 0.2
-        max_training_iter = 1_000_000
+        max_training_iter = 20_000
         k_epochs = 10
         num_cells = 64
         layer_num = 3
