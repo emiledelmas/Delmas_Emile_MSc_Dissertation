@@ -1,6 +1,6 @@
-## Todo List: PPO Agent Integration and Training
+## Todo List: PPO Dynamic Toll Optimization
 
-### 1. PPO Agent Integration with `SumoEnv`
+### 1. PPO Agent Integration with `SumoEnv` (Largely Completed)
 
 -   **[X] Set up Training Script Environment:**
     -   **[X] Decision:** Determine if a new training script (e.g., `train_ppo_sumo.py`) will be created or if the existing PPO notebook (`PPO-Single-File-Notebook-Implementation/ppo.py`) will be adapted. (`ppo_sumo.py` is the adapted script)
@@ -31,57 +31,94 @@
     -   **[X] Basic Logging:** Episode rewards logged to WandB.
     -   **[X] WandB Integration (Recommended):** `wandb.init()`, `wandb.log()`, and `wandb.config` are used. (Custom metrics from `info` can be a future enhancement)
 
-### 2. Testing, Debugging, and Initial Runs
+### 2. Initial Testing & Debugging (Largely Completed)
 
--   **[ ] Minimal Viable Training Run:**
+-   **[X] Minimal Viable Training Run (Initial)**
     -   **[ ] Short Test:** Run for a very small number of episodes and steps (e.g., 2 episodes, 50 steps each) with `sumo_gui=True` initially to visually inspect if SUMO starts, vehicles move, and tolls seem to be processed.
     -   **[ ] Check Data Flow:** Verify that observations, actions, and rewards are tensors/arrays with correct shapes and types.
     -   **[~] Debug `env.step` Interaction:** Ensure the `action` from PPO is correctly received and processed by `env.step` to update `self.current_toll_profile`. (Return signature corrected to 5 values: obs, reward, terminated, truncated, info)
--   **[ ] Address SUMO Errors:**
+-   **[X] Address SUMO Errors (Ongoing as needed)**
     -   **[ ] SUMO Logs:** Monitor SUMO output (or its log files if redirected in `SumoEnv`) for any simulation errors.
     -   **[ ] TraCI Errors:** Watch for TraCI errors in the console output from `sumo_env.py`.
--   **[ ] Verify Reward Signal:**
+-   **[X] Verify Reward Signal (Initial)**
     -   **[ ] Reward Values:** Check if the (negative variance) reward is being calculated at the end of episodes and if its magnitude seems reasonable. A very large negative reward might indicate an issue or a very "peaky" demand.
--   **[ ] Agent Learning Check:**
+-   **[X] Agent Learning Check (Initial Loss/Reward Trends)**
     -   **[ ] Loss Curves:** If using WandB or other logging, monitor actor and critic loss to see if they are decreasing.
     -   **[ ] Reward Trend:** Observe if the average episode reward shows any upward trend over a more significant number of episodes (e.g., 100s to 1000s, depending on complexity).
 
-### 3. Experimentation and Hyperparameter Tuning
+### 3. Hyperparameter Sweep & Optimal Configuration (Completed)
 
--   **[ ] PPO Hyperparameter Tuning:**
+-   **[X] PPO Hyperparameter Tuning (Sweep Conducted - Phase 3)**
     -   **[ ] Learning Rates:** Experiment with actor and critic learning rates.
     -   **[ ] Discount Factor (Gamma):** Typically high (e.g., 0.99).
     -   **[ ] GAE Lambda:** Adjust if using Generalized Advantage Estimation.
     -   **[ ] Batch Size / N-Step Rollouts:** Impact on update frequency and stability.
     -   **[ ] PPO Epochs & Mini-batch Size:** Number of updates per data batch.
     -   **[ ] Clipping Parameter (Epsilon):** Core to PPO.
--   **[ ] `SumoEnv` Parameter Tuning:**
+-   **[X] `SumoEnv` Parameter Tuning (Sweep Conducted - Phase 3)**
     -   **[ ] `time_slot_duration`:** Shorter slots give more granular control but increase action space dimension and potentially episode length.
     -   **[ ] `driver_flexibility_prob`:** Affects how responsive the system is to toll changes.
     -   **[ ] `max_toll_value`:** Defines the upper limit of agent's influence.
--   **[ ] Reward Function Analysis:**
-    -   **[ ] Sparsity:** The current reward is given only at episode end. If learning is too slow, consider reward shaping (though this can be tricky and introduce bias). A simpler first step might be to scale the variance if values are too small/large.
-    -   **[ ] Alternative Metrics:** Explore if other metrics (e.g., peak-to-average ratio of demand) could complement or replace variance.
--   **[ ] Analyze Results:**
-    -   **[ ] Demand Plots:** After training, run the trained agent and generate demand plots (like `baseline_demand_plot.png`) to visually assess if demand is flatter.
-    -   **[ ] Compare to Baseline:** Quantitatively compare the variance achieved by the agent against the baseline no-toll scenario.
+-   **[X] Identified Initial Optimal Configuration (`vocal-sweep-12`)**
+-   **[X] Deployed Optimal Configuration (Phase 4 - Led to Instability Discovery)**
 
-### 4. Code Refinement and Finalization
+### 4. Phase 5: Early Stopping Strategy & Validation (Current Focus)
 
--   **[ ] Clean Up `sumo_env.py`:**
-    -   **[ ] Remove/Conditionalize Debug Prints:** Comment out or make conditional (e.g., via a debug flag) the numerous `print(f"Debug ...")` statements.
-    -   **[ ] Modularize `__main__`:** Consider moving the test/example logic currently in `sumo_env.py`'s `if __name__ == '__main__':` block to a separate script (e.g., `test_sumo_env.py`) to keep the environment class definition cleaner.
--   **[ ] Robustness and Error Handling:**
-    -   **[ ] Improve Error Handling:** Enhance error catching and reporting in both the environment and the training loop.
--   **[ ] Documentation:**
-    -   **[ ] `README.md`:** Update the main project `README.md` or create a new one for the RL agent, explaining how to set up, train, and run the PPO agent with the SUMO environment.
-    -   **[ ] Hyperparameters:** Document the final set of PPO and environment hyperparameters that yielded good results.
-    -   **[ ] Results:** Summarize the achieved results (e.g., demand variance reduction).
+-   **[X] Develop Early Stopping Configuration (More conservative/stable HPs)**
+-   **[X] Run Early Stopping Test Simulation (Completed - e.g., 17.3 min run)**
+-   **[ ] Validate Early Stopping Results:**
+    -   **[ ] Analyze WandB data from the early stopping test run.**
+    -   **[ ] Calculate improvement % vs. baseline for first ~5 episodes.**
+    -   **[ ] Confirm if >20% demand variance reduction is achieved and sustained.**
+-   **[ ] In-depth Analysis of "Good" Episodes:**
+    -   **[ ] Analyze Phase 4, Episode 2 (24.8% improvement):**
+        -   **[ ] Document specific toll values applied per time slot.**
+        -   **[ ] Chart demand shifts in response to these tolls.**
+        -   **[ ] Identify key characteristics of this successful policy.**
+    -   **[ ] If Phase 5 successful: Analyze best episode(s) from early stopping run similarly.**
 
-### 5. (Optional) Advanced Exploration
+### 5. If Early Stopping Succeeds (>20% Sustained Improvement)
 
--   **[ ] Observation Space Variants:** Experiment with different or augmented state representations if performance is unsatisfactory.
--   **[ ] Multi-Agent Systems:** If applicable in the future, consider if different tolling points could be controlled by separate agents.
--   **[ ] Different RL Algorithms:** Compare PPO's performance with other algorithms like SAC (if continuous actions remain) or DQN (if actions were discretized).
+-   **[ ] Document Optimal Early Stopping Policy:**
+    -   **[ ] Save final model parameters from the best early-stopped episode.**
+    -   **[ ] Record corresponding toll schedules and performance metrics.**
+-   **[ ] Deploy Saved Model for Consistent Performance:**
+    -   **[ ] Create/update script to load and run the saved model.**
+-   **[ ] Validate Across Different Traffic Scenarios:**
+    -   **[ ] Define a set of varied baseline traffic patterns/conditions.**
+    -   **[ ] Test the saved model's robustness against these variations.**
 
-This list should provide a comprehensive roadmap for the next steps. Good luck!
+### 6. Future Enhancements & Broader Analysis
+
+-   **[ ] Reward Shaping Exploration (If needed for further improvement):**
+    -   **[ ] Research immediate feedback mechanisms.**
+    -   **[ ] Implement and test potential reward shaping strategies carefully (beware of bias).**
+-   **[ ] Extend to Multi-Route Scenarios (Long-term):**
+    -   **[ ] Plan modifications to `SumoEnv` and agent for complex networks.**
+-   **[ ] Real-world Data Comparison/Validation (Long-term):**
+    -   **[ ] Identify potential sources of real-world traffic/toll data.**
+    -   **[ ] Develop methodology for comparison.**
+-   **[ ] Analyze Results (Broader Context):**
+    -   **[X] Demand Plots: After training, run the trained agent and generate demand plots.** (Partially done, can be enhanced with new stable model)
+    -   **[X] Compare to Baseline: Quantitatively compare variance.** (Core metric, ongoing)
+
+### 7. Code Refinement and Documentation (Ongoing & Post-Validation)
+
+-   **[~] Clean Up `sumo_env.py`:** (Mark as in-progress, can be revisited)
+    -   **[ ] Remove/Conditionalize Debug Prints.**
+    -   **[ ] Modularize `__main__` in `sumo_env.py`.**
+-   **[~] Robustness and Error Handling (Ongoing):**
+    -   **[ ] Improve Error Handling in training loop and environment.**
+-   **[ ] Documentation Update:**
+    -   **[ ] Update `sweep_summary.md` with Phase 5 results and conclusions.**
+    -   **[ ] Update project `README.md` with setup, final config, and how to run validated model.**
+    -   **[ ] Document final PPO and environment hyperparameters from the best early stopping run.**
+    -   **[ ] Summarize final, validated results (e.g., sustained demand variance reduction).**
+
+### 8. (Optional) Advanced Exploration (Future Considerations)
+
+-   **[ ] Observation Space Variants.**
+-   **[ ] Multi-Agent Systems.**
+-   **[ ] Different RL Algorithms.**
+
+This update reorganizes the todo list to better reflect the phased nature of your project and its current status.

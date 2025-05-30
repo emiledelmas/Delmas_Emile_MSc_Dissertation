@@ -22,6 +22,12 @@ import os
 import random
 from gymnasium.wrappers.record_video import RecordVideo
 from gymnasium.wrappers import NormalizeObservation
+import matplotlib.pyplot as plt
+import matplotlib
+matplotlib.use('Agg')  # FIXED: Use non-GUI backend for sweep runs
+import io
+from PIL import Image
+import argparse
 
 # Add SumoEnv import
 import sys
@@ -329,7 +335,14 @@ class Actor_Critic_net(nn.Module):
     def get_value(self, x):
         if not self.continous_observation:
             x = F.one_hot(x.long(), num_classes=self.obs_dim).float()
-        return self.critic(x).item()
+
+        if self.parameters_hardshare:
+            # For shared parameters, use forward method and extract value
+            _, value = self.forward(x)
+            return value.item()
+        else:
+            # For separate parameters, use critic directly
+            return self.critic(x).item()
 
     def act(self, x):
         if self.continous_action:
@@ -438,6 +451,12 @@ class PPO:
         self._episode_reward = 0
         self._early_stop_count = 0
 
+        # Initialize demand tracking for baseline comparison
+        self.baseline_demand_variance = None  # Will be set from first few episodes
+        self.demand_variance_history = []
+        self.best_demand_variance = float('inf')
+        self.best_episode_data = None
+
         if isinstance(action_space, Box):
             self.continous_action = True
         elif isinstance(action_space, Discrete):
@@ -492,10 +511,14 @@ class PPO:
 
         self.device = device
 
-        # These two lines monitor the weights and gradients
-        wandb.watch(self.actor_critic.actor, log="all", log_freq=1000, idx=1)
-        wandb.watch(self.actor_critic.critic, log="all", log_freq=1000, idx=2)
-        # wandb.watch(self.actor_critic, log='all', log_freq=1000)
+        # Monitor weights and gradients - handle both shared and separate parameter cases
+        if parameters_hardshare:
+            # For shared parameters, watch the entire actor_critic network
+            wandb.watch(self.actor_critic, log="all", log_freq=1000)
+        else:
+            # For separate parameters, watch actor and critic separately
+            wandb.watch(self.actor_critic.actor, log="all", log_freq=1000, idx=1)
+            wandb.watch(self.actor_critic.critic, log="all", log_freq=1000, idx=2)
 
     def roll_out(self, env):
         """rollout for experience
@@ -560,16 +583,28 @@ class PPO:
 
                 self.memory.GAE_cal(last_value)
 
+                # FIXED: Extract demand data BEFORE reset while data is still available
+                print(f"DEBUG: About to extract demand data for episode {self.episode_count}")
+                try:
+                    demand_log_data = self._extract_and_log_demand_data(env)
+                    log_data = {"episode_reward": self._episode_reward}
+                    log_data.update(demand_log_data)
+                    print(f"DEBUG: Successfully extracted {len(demand_log_data)} demand metrics")
+                except Exception as e:
+                    print(f"Warning: Could not extract demand data: {e}")
+                    import traceback
+                    traceback.print_exc()
+
+                # NOW reset the environment (this clears the departed_vehicles_log)
                 self._last_obs, _ = env.reset()
+
+                wandb.log(log_data, step=self.global_step)
 
                 self.episode_count += 1
 
                 print(
                     f"WANDB LOG: Logging episode_reward: {self._episode_reward} at global_step: {self.global_step}"
                 )  # DEBUG PRINT
-                wandb.log(
-                    {"episode_reward": self._episode_reward}, step=self.global_step
-                )
 
                 self._episode_reward = 0
 
@@ -581,6 +616,392 @@ class PPO:
             )
             last_value = self.actor_critic.get_value(input_tensor)
         self.memory.GAE_cal(last_value)
+
+    def _extract_and_log_demand_data(self, env):
+        """
+        Extract comprehensive demand data from the environment and prepare it for wandb logging.
+
+        Args:
+            env: The SumoEnv instance
+
+        Returns:
+            dict: Dictionary of data to log to wandb
+        """
+        log_data = {}
+
+        # Skip if no demand data available
+        if not hasattr(env, 'departed_vehicles_log'):
+            # Only print in debug mode to avoid spam
+            if hasattr(env, 'verbose') and env.verbose:
+                print(f"DEBUG: Environment has no 'departed_vehicles_log' attribute")
+            return log_data
+
+        # Add SUMO debugging information - only in debug/verbose mode
+        if hasattr(env, 'verbose') and env.verbose:
+            try:
+                if hasattr(env, 'traci_connected') and env.traci_connected:
+                    import traci
+                    vehicle_count = traci.vehicle.getIDCount()
+                    sim_time = traci.simulation.getTime()
+                    min_expected = traci.simulation.getMinExpectedNumber()
+                    print(f"DEBUG: SUMO status - Time: {sim_time:.1f}s, Current vehicles: {vehicle_count}, Min expected: {min_expected}")
+            except Exception as e:
+                print(f"DEBUG: Could not get SUMO status: {e}")
+
+        if not env.departed_vehicles_log:
+            # Production logging: Less verbose but still informative
+            print(f"WARNING: No demand data collected for episode {self.episode_count}")
+            print(f"Episode duration: {env.current_sim_step} steps ({env.current_sim_step * env.sim_step_length:.1f}s)")
+            return log_data
+
+        # Production logging: Concise summary
+        total_vehicles = sum(entry[1] for entry in env.departed_vehicles_log)
+        print(f"Episode {self.episode_count}: Collected {len(env.departed_vehicles_log)} data points, {total_vehicles} total vehicles")
+
+        # Extract basic parameters from environment
+        num_time_slots = getattr(env, 'num_time_slots', 1)
+        time_slot_duration = getattr(env, 'time_slot_duration', 300)
+        current_toll_profile = getattr(env, 'current_toll_profile', np.zeros(num_time_slots))
+
+        # Print parameters only in debug mode
+        if hasattr(env, 'verbose') and env.verbose:
+            print(f"DEBUG: num_time_slots={num_time_slots}, time_slot_duration={time_slot_duration}")
+            print(f"DEBUG: toll_profile={current_toll_profile}")
+
+        # Process demand data into time slots
+        departures_per_slot = np.zeros(num_time_slots)
+        demand_over_time = []
+
+        for time_sec, num_departed in env.departed_vehicles_log:
+            demand_over_time.append([time_sec, num_departed])
+
+            # Calculate slot index (accounting for simulation step timing)
+            if time_slot_duration > 0:
+                slot_idx = int((time_sec - 1.0) / time_slot_duration)  # -1 for step timing
+                slot_idx = max(0, min(slot_idx, num_time_slots - 1))
+                departures_per_slot[slot_idx] += num_departed
+
+        # Print processed data only in debug mode
+        if hasattr(env, 'verbose') and env.verbose:
+            print(f"DEBUG: departures_per_slot={departures_per_slot}")
+
+        # Calculate demand metrics
+        total_departures = np.sum(departures_per_slot)
+        demand_variance = np.var(departures_per_slot) if total_departures > 0 else 0.0
+        demand_std = np.std(departures_per_slot) if total_departures > 0 else 0.0
+
+        # Print calculated metrics only in debug mode
+        if hasattr(env, 'verbose') and env.verbose:
+            print(f"DEBUG: total_departures={total_departures}, demand_variance={demand_variance}")
+
+        # Track demand variance history
+        self.demand_variance_history.append(demand_variance)
+
+        # Update best performing episode tracking
+        if demand_variance < self.best_demand_variance and total_departures > 0:
+            self.best_demand_variance = demand_variance
+            self.best_episode_data = {
+                'episode': self.episode_count,
+                'demand_variance': demand_variance,
+                'departures_per_slot': departures_per_slot.copy(),
+                'toll_profile': current_toll_profile.copy(),
+                'total_departures': total_departures
+            }
+
+        # Establish baseline from early episodes (episodes 1-3) when tolls are likely minimal/random
+        if self.episode_count <= 3:
+            if self.baseline_demand_variance is None:
+                self.baseline_demand_variance = demand_variance
+            else:
+                # Average with previous baseline estimates
+                self.baseline_demand_variance = (self.baseline_demand_variance + demand_variance) / 2
+
+        # Calculate demand distribution evenness (coefficient of variation)
+        mean_demand = np.mean(departures_per_slot) if total_departures > 0 else 0.0
+        demand_cv = demand_std / (mean_demand + 1e-8)  # Coefficient of variation
+
+        # Calculate baseline comparison metrics
+        variance_improvement = 0.0
+        variance_improvement_pct = 0.0
+        if self.baseline_demand_variance is not None and self.baseline_demand_variance > 0:
+            variance_improvement = self.baseline_demand_variance - demand_variance
+            variance_improvement_pct = (variance_improvement / self.baseline_demand_variance) * 100
+
+        # Calculate policy effectiveness score
+        total_toll_value = np.sum(current_toll_profile)
+        # Effectiveness: variance reduction per unit of toll
+        policy_effectiveness = variance_improvement / (total_toll_value + 1e-8) if total_toll_value > 0 else 0.0
+
+        # Log basic demand metrics
+        log_data.update({
+            "demand/total_departures": total_departures,
+            "demand/variance": demand_variance,
+            "demand/std": demand_std,
+            "demand/coefficient_of_variation": demand_cv,
+            "demand/mean_per_slot": mean_demand,
+        })
+
+        # Log baseline comparison metrics
+        if self.baseline_demand_variance is not None:
+            log_data.update({
+                "comparison/baseline_variance": self.baseline_demand_variance,
+                "comparison/variance_improvement": variance_improvement,
+                "comparison/variance_improvement_pct": variance_improvement_pct,
+                "comparison/is_better_than_baseline": 1.0 if variance_improvement > 0 else 0.0,
+            })
+
+        # Log best episode comparison
+        if self.best_episode_data is not None:
+            log_data.update({
+                "comparison/best_variance_so_far": self.best_demand_variance,
+                "comparison/best_episode_number": self.best_episode_data['episode'],
+                "comparison/episodes_since_best": self.episode_count - self.best_episode_data['episode'],
+            })
+
+        # Log demand per slot
+        for i, demand in enumerate(departures_per_slot):
+            log_data[f"demand/slot_{i+1}_departures"] = demand
+
+        # Log toll policy
+        for i, toll in enumerate(current_toll_profile):
+            log_data[f"policy/slot_{i+1}_toll"] = toll
+
+        # Calculate and log toll policy metrics
+        toll_variance = np.var(current_toll_profile)
+        max_toll = np.max(current_toll_profile)
+        min_toll = np.min(current_toll_profile)
+        toll_range = max_toll - min_toll
+
+        log_data.update({
+            "policy/toll_variance": toll_variance,
+            "policy/toll_range": toll_range,
+            "policy/max_toll": max_toll,
+            "policy/min_toll": min_toll,
+            "policy/total_toll_value": total_toll_value,
+            "policy/effectiveness_score": policy_effectiveness,
+        })
+
+        # Calculate demand smoothness score (lower is better)
+        # This measures how "smooth" the demand distribution is
+        demand_smoothness = np.sum(np.abs(np.diff(departures_per_slot))) if len(departures_per_slot) > 1 else 0.0
+        log_data["demand/smoothness_score"] = demand_smoothness
+
+        # Log rolling average metrics (last 5 episodes)
+        if len(self.demand_variance_history) >= 5:
+            recent_avg_variance = np.mean(self.demand_variance_history[-5:])
+            recent_variance_trend = np.polyfit(range(5), self.demand_variance_history[-5:], 1)[0]  # Slope
+            log_data.update({
+                "trends/recent_avg_variance": recent_avg_variance,
+                "trends/variance_trend_slope": recent_variance_trend,  # Negative is improving
+            })
+
+        # Create and log demand visualization every few episodes
+        if self.episode_count % 5 == 0 or self.episode_count <= 3:  # Log plots for early episodes and every 5th episode
+            try:
+                demand_plot = self._create_demand_plot(demand_over_time, departures_per_slot,
+                                                     current_toll_profile, time_slot_duration)
+                if demand_plot is not None:
+                    log_data["demand/demand_over_time_plot"] = demand_plot
+                    # Only print success in debug mode
+                    if hasattr(env, 'verbose') and env.verbose:
+                        print(f"DEBUG: Created demand plot for episode {self.episode_count}")
+                # Remove else block to reduce spam in sweep mode
+            except Exception as e:
+                # Only print errors in debug mode
+                if hasattr(env, 'verbose') and env.verbose:
+                    print(f"Warning: Could not create demand plot: {e}")
+
+        # Log demand distribution as histogram data
+        if total_departures > 0:
+            try:
+                # Create histogram data for wandb
+                slot_labels = [f"Slot {i+1}" for i in range(num_time_slots)]
+                log_data["demand/departures_by_slot"] = wandb.Histogram(
+                    np_histogram=(departures_per_slot, slot_labels)
+                )
+                # Only print success in debug mode
+                if hasattr(env, 'verbose') and env.verbose:
+                    print(f"DEBUG: Created demand histogram")
+            except Exception as e:
+                # Only print errors in debug mode
+                if hasattr(env, 'verbose') and env.verbose:
+                    print(f"Warning: Could not create demand histogram: {e}")
+
+        # Log a summary table every 10 episodes
+        if self.episode_count % 10 == 0:
+            try:
+                self._log_summary_table()
+                # Only print success in debug mode
+                if hasattr(env, 'verbose') and env.verbose:
+                    print(f"DEBUG: Created summary table for episode {self.episode_count}")
+            except Exception as e:
+                # Only print errors in debug mode
+                if hasattr(env, 'verbose') and env.verbose:
+                    print(f"Warning: Could not create summary table: {e}")
+
+        # Always print the final logging count (important for both debug and sweep)
+        if hasattr(env, 'verbose') and env.verbose:
+            print(f"DEBUG: Logging {len(log_data)} demand metrics to wandb")
+
+        return log_data
+
+    def _log_summary_table(self):
+        """
+        Create and log a summary table showing episode progression.
+        """
+        try:
+            # Prepare data for the last 10 episodes or all available episodes
+            recent_episodes = min(10, len(self.demand_variance_history))
+            if recent_episodes == 0:
+                return
+
+            # Create table data
+            table_data = []
+            start_idx = max(0, len(self.demand_variance_history) - recent_episodes)
+
+            for i, variance in enumerate(self.demand_variance_history[start_idx:], start=start_idx + 1):
+                improvement = "N/A"
+                if self.baseline_demand_variance is not None and self.baseline_demand_variance > 0:
+                    improvement_pct = ((self.baseline_demand_variance - variance) / self.baseline_demand_variance) * 100
+                    improvement = f"{improvement_pct:.1f}%"
+
+                is_best = "✓" if variance == self.best_demand_variance else ""
+
+                table_data.append([
+                    i,  # Episode
+                    f"{variance:.2f}",  # Variance
+                    improvement,  # vs Baseline
+                    is_best  # Best so far
+                ])
+
+            # Create wandb table
+            columns = ["Episode", "Demand Variance", "vs Baseline", "Best"]
+            table = wandb.Table(data=table_data, columns=columns)
+
+            wandb.log({
+                "summary/recent_episodes_table": table,
+                "summary/baseline_reference": self.baseline_demand_variance or 0.0,
+            }, step=self.global_step)
+
+        except Exception as e:
+            print(f"Error creating summary table: {e}")
+
+    def _create_demand_plot(self, demand_over_time, departures_per_slot, toll_profile, time_slot_duration):
+        """
+        Create a comprehensive demand visualization plot.
+
+        Args:
+            demand_over_time: List of [time, departures] pairs
+            departures_per_slot: Array of total departures per time slot
+            toll_profile: Array of toll values per time slot
+            time_slot_duration: Duration of each time slot in seconds
+
+        Returns:
+            wandb.Image: Plot as wandb image object
+        """
+        try:
+            fig, axes = plt.subplots(2, 2, figsize=(15, 10))
+            fig.suptitle(f'Traffic Demand Analysis - Episode {self.episode_count}', fontsize=16)
+
+            # Plot 1: Demand over time (raw data)
+            ax1 = axes[0, 0]
+            if demand_over_time:
+                times = [entry[0] for entry in demand_over_time]
+                departures = [entry[1] for entry in demand_over_time]
+                ax1.plot(times, departures, 'b-', marker='o', markersize=3, alpha=0.7)
+
+                # Add vertical lines for time slot boundaries
+                max_time = max(times) if times else time_slot_duration * len(toll_profile)
+                for i in range(1, len(toll_profile)):
+                    slot_boundary = i * time_slot_duration
+                    if slot_boundary <= max_time:
+                        ax1.axvline(x=slot_boundary, color='red', linestyle='--', alpha=0.5)
+
+            ax1.set_title('Demand Over Time')
+            ax1.set_xlabel('Simulation Time (s)')
+            ax1.set_ylabel('Vehicles Departed per Step')
+            ax1.grid(True, alpha=0.3)
+
+            # Plot 2: Demand by time slot (aggregated)
+            ax2 = axes[0, 1]
+            slot_indices = range(len(departures_per_slot))
+            bars = ax2.bar(slot_indices, departures_per_slot, alpha=0.7, color='skyblue', edgecolor='navy')
+            ax2.set_title('Total Demand per Time Slot')
+            ax2.set_xlabel('Time Slot')
+            ax2.set_ylabel('Total Vehicles Departed')
+            ax2.set_xticks(slot_indices)
+            ax2.set_xticklabels([f'Slot {i+1}' for i in slot_indices])
+
+            # Add value labels on bars
+            for bar, value in zip(bars, departures_per_slot):
+                height = bar.get_height()
+                ax2.text(bar.get_x() + bar.get_width()/2., height + 0.1,
+                        f'{int(value)}', ha='center', va='bottom')
+
+            # Plot 3: Toll policy
+            ax3 = axes[1, 0]
+            toll_bars = ax3.bar(slot_indices, toll_profile, alpha=0.7, color='orange', edgecolor='red')
+            ax3.set_title('Toll Policy by Time Slot')
+            ax3.set_xlabel('Time Slot')
+            ax3.set_ylabel('Toll Value')
+            ax3.set_xticks(slot_indices)
+            ax3.set_xticklabels([f'Slot {i+1}' for i in slot_indices])
+
+            # Add value labels on toll bars
+            for bar, value in zip(toll_bars, toll_profile):
+                height = bar.get_height()
+                ax3.text(bar.get_x() + bar.get_width()/2., height + 0.01,
+                        f'{value:.2f}', ha='center', va='bottom')
+
+            # Plot 4: Demand vs Toll correlation
+            ax4 = axes[1, 1]
+            ax4.scatter(toll_profile, departures_per_slot, s=100, alpha=0.7, c='green')
+
+            # Add slot labels to scatter points
+            for i, (toll, demand) in enumerate(zip(toll_profile, departures_per_slot)):
+                ax4.annotate(f'S{i+1}', (toll, demand), xytext=(5, 5),
+                           textcoords='offset points', fontsize=9)
+
+            ax4.set_title('Demand vs Toll Value')
+            ax4.set_xlabel('Toll Value')
+            ax4.set_ylabel('Total Departures')
+            ax4.grid(True, alpha=0.3)
+
+            # Add trend line if we have enough data points
+            if len(toll_profile) > 2:
+                try:
+                    z = np.polyfit(toll_profile, departures_per_slot, 1)
+                    p = np.poly1d(z)
+                    x_trend = np.linspace(min(toll_profile), max(toll_profile), 100)
+                    ax4.plot(x_trend, p(x_trend), "r--", alpha=0.8, linewidth=2)
+                    ax4.text(0.05, 0.95, f'Trend: y = {z[0]:.2f}x + {z[1]:.2f}',
+                           transform=ax4.transAxes, bbox=dict(boxstyle="round,pad=0.3", facecolor="white", alpha=0.8))
+                except:
+                    pass  # Skip trend line if calculation fails
+
+            plt.tight_layout()
+
+            # Convert plot to wandb Image
+            buf = io.BytesIO()
+            plt.savefig(buf, format='png', dpi=100, bbox_inches='tight')
+            buf.seek(0)
+
+            # Create PIL Image from buffer
+            pil_image = Image.open(buf)
+
+            # Create wandb Image
+            wandb_image = wandb.Image(pil_image, caption=f"Demand Analysis - Episode {self.episode_count}")
+
+            plt.close(fig)  # Close figure to free memory
+            buf.close()
+
+            return wandb_image
+
+        except Exception as e:
+            print(f"Error creating demand plot: {e}")
+            if 'fig' in locals():
+                plt.close(fig)
+            return None
 
     def evaluate_recording(self, env):
         self.actor_critic.eval()
@@ -712,8 +1133,12 @@ class PPO:
         # Logging, use the same metric as stable-baselines3 to compare performance
         with torch.no_grad():
             if self.continous_action:
-                mean_std = np.exp(self.actor_critic.actor.log_std.mean().item())
-                # wandb.log({'mean_std': mean_std}) # Will be logged with other metrics
+                if self.parameters_hardshare:
+                    # For shared parameters, access log_std directly from actor_critic
+                    mean_std = np.exp(self.actor_critic.log_std.mean().item())
+                else:
+                    # For separate parameters, access log_std from actor
+                    mean_std = np.exp(self.actor_critic.actor.log_std.mean().item())
 
         log_data = {
             "actor_loss": np.mean(actor_loss_list),
@@ -742,184 +1167,231 @@ class PPO:
 
             self.optimise()
 
+        # Log final training summary with demand analysis
+        self._log_final_summary()
+
         # save the model to the wandb run folder
         # PATH = os.path.join(wandb.run.dir, "actor_critic.pt")
         # torch.save(self.actor_critic.state_dict(), PATH)
 
         wandb.run.summary["total_episode"] = self.episode_count
 
+    def _log_final_summary(self):
+        """
+        Log comprehensive final summary of training results.
+        """
+        try:
+            print(f"DEBUG: _log_final_summary called with demand_variance_history length: {len(self.demand_variance_history)}")
+            if not self.demand_variance_history:
+                print("No demand variance history to summarize")
+                print(f"DEBUG: demand_variance_history = {self.demand_variance_history}")
+                print(f"DEBUG: episode_count = {self.episode_count}")
+                return
 
-"""## Sweep Configuration
-### Mujoco environment
----
-This sweep evaluates the performance of my PPO with Mujoco environments. The hyperparameters follow the original PPO paper. Please check [this](https://docs.wandb.ai/guides/sweeps/define-sweep-configuration) for more detail about *wandb* sweep.
+            # Calculate overall statistics
+            final_variance = self.demand_variance_history[-1] if self.demand_variance_history else 0.0
+            avg_variance = np.mean(self.demand_variance_history)
+            min_variance = np.min(self.demand_variance_history)
+            variance_improvement_overall = 0.0
 
-"""
+            if self.baseline_demand_variance is not None and self.baseline_demand_variance > 0:
+                variance_improvement_overall = ((self.baseline_demand_variance - final_variance) / self.baseline_demand_variance) * 100
 
+            # Log final summary metrics
+            final_summary = {
+                "final_summary/total_episodes": len(self.demand_variance_history),
+                "final_summary/final_demand_variance": final_variance,
+                "final_summary/average_demand_variance": avg_variance,
+                "final_summary/best_demand_variance": self.best_demand_variance,
+                "final_summary/baseline_demand_variance": self.baseline_demand_variance or 0.0,
+                "final_summary/overall_improvement_pct": variance_improvement_overall,
+                "final_summary/best_episode": self.best_episode_data['episode'] if self.best_episode_data else 0,
+            }
+
+            # Calculate consistency metrics
+            variance_std = np.std(self.demand_variance_history)
+            variance_cv = variance_std / (avg_variance + 1e-8)
+
+            final_summary.update({
+                "final_summary/variance_consistency": variance_cv,  # Lower is more consistent
+                "final_summary/variance_std": variance_std,
+            })
+
+            # Performance classification
+            if variance_improvement_overall > 20:
+                performance_class = "Excellent"
+            elif variance_improvement_overall > 10:
+                performance_class = "Good"
+            elif variance_improvement_overall > 0:
+                performance_class = "Slight Improvement"
+            else:
+                performance_class = "No Improvement"
+
+            final_summary["final_summary/performance_class"] = performance_class
+
+            # Log to wandb
+            wandb.log(final_summary, step=self.global_step)
+
+            # Also update wandb run summary for easy comparison in sweeps
+            wandb.run.summary.update({
+                "best_demand_variance": self.best_demand_variance,
+                "final_demand_variance": final_variance,
+                "baseline_demand_variance": self.baseline_demand_variance or 0.0,
+                "overall_improvement_pct": variance_improvement_overall,
+                "performance_class": performance_class,
+                "training_consistency": variance_cv,
+            })
+
+            print(f"\n🎯 TRAINING SUMMARY:")
+            print(f"Episodes completed: {len(self.demand_variance_history)}")
+            print(f"Baseline demand variance: {self.baseline_demand_variance:.3f}" if self.baseline_demand_variance else "Baseline: Not established")
+            print(f"Final demand variance: {final_variance:.3f}")
+            print(f"Best demand variance: {self.best_demand_variance:.3f} (Episode {self.best_episode_data['episode'] if self.best_episode_data else 'N/A'})")
+            print(f"Overall improvement: {variance_improvement_overall:.1f}%")
+            print(f"Performance class: {performance_class}")
+
+        except Exception as e:
+            print(f"Error creating final summary: {e}")
+
+
+# Sweep configuration for multi-objective optimization
 sweep_configuration = {
     "method": "bayes",
     "metric": {"goal": "maximize", "name": "episode_reward"},
     "parameters": {
         "actor_lr": {"values": [1e-4, 3e-4, 1e-3]},
-        "critic_lr": {"values": [1e-4, 3e-4, 1e-3]},
-        "memory_size": {"values": [1024, 2048, 4096]},
-        "k_epochs": {"values": [5, 10, 20]},
-        "gamma": {"values": [0.95, 0.99]},
-        "lam": {"values": [0.90, 0.95]},
+        "critic_lr": {"values": [3e-4, 1e-3]},
+        "memory_size": {"values": [256, 512]},
+        "k_epochs": {"values": [3, 5]},
+        "gamma": {"value": 0.99},
+        "lam": {"value": 0.95},
         "early_stop": {"value": False},
         "cal_total_loss": {"value": True},
-        "parameters_hardshare": {"value": False},
-        "seed": {"value": 43201},
-        "c1": {"values": [0.1, 0.5, 1.0]},
-        "c2": {"values": [0, 0.01, 0.1]},
-        "minibatch_size": {"values": [32, 64, 128]},
+        "seed": {"value": 42},
+        "c1": {"values": [0.5, 1.0, 1.5]},
+        "c2": {"values": [0, 0.005, 0.01]},
+        "minibatch_size": {"values": [32, 64]},
         "kl_threshold": {"value": 0.15},
-        "max_grad_norm": {"values": [0.5, 1.0]},
-        "eps_clip": {"values": [0.1, 0.2, 0.3]},
-        "hidden_dim": {"values": [64, 128, 256]},
-        "layer_num": {"values": [2, 3, 4]},
-        "max_iterations": {
-            "distribution": "int_uniform",
-            "min": 50_000,
-            "max": 300_000,
-        },
-        # 'max_iterations': {'value': 50000},
-        # 'env_name': {'value': 'Taxi-v3'},
+        "max_grad_norm": {"value": 0.5},
+        "eps_clip": {"value": 0.2},
+        "hidden_dim": {"values": [32, 64]},
+        "layer_num": {"values": [2, 3]},
+        "max_iterations": {"distribution": "int_uniform", "min": 5_000, "max": 15_000},
+        # MORL parameters
+        "alpha": {"values": [0.5, 1.0, 1.5]},  # Traffic smoothing weight
+        "beta": {"values": [0.0, 0.01, 0.05, 0.1]},  # Revenue generation weight
+        "gamma_penalty": {"values": [0.0, 0.01, 0.05]},  # Excessive toll penalty
+        # Environment parameters
+        "sumo_driver_flexibility_prob": {"values": [0.2, 0.3]},
+        "sumo_max_toll_value": {"values": [5.0, 10.0]},
+        "sumo_sim_duration": {"value": 1800},  # 30 minutes
+        "sumo_num_time_slots": {"value": 6},
     },
-    "early_terminate": {"type": "hyperband", "min_iter": 20, "max_iter": 100, "s": 2},
+    "early_terminate": {"type": "hyperband", "min_iter": 3, "max_iter": 10, "s": 2},
 }
 
 
-def main(debug=False, experiment_name="SumoDynamicToll_PPO_Debug"):
-    # device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+def main(
+    debug=False,
+    experiment_name="MORL_DynamicTolling",
+    alpha=1.0,
+    beta=0.0,
+    gamma_penalty=0.0,
+    use_gui=False
+):
+    """
+    Main training function with multi-objective support.
+
+    Args:
+        debug: Whether to run in debug mode
+        experiment_name: Name for the experiment
+        alpha: Weight for traffic smoothing objective
+        beta: Weight for revenue generation objective
+        gamma_penalty: Weight for excessive toll penalty
+        use_gui: Whether to run SUMO with GUI
+    """
     device = torch.device("cpu")
 
     if debug:
         run = wandb.init(
-            project="SUMO-PPO-DynamicTolls",
+            project="MORL-DynamicTolling-Debug",
             name=experiment_name,
-            mode="disabled",
-            # config = sweep_configuration
+            mode="online",
         )
-        gamma = 0.99
-        lamb = 0.95
-        eps_clip = 0.2
-        max_training_iter = 20_000
-        k_epochs = 10
-        num_cells = 64
-        layer_num = 3
-        actor_lr = 3e-4
-        critic_lr = actor_lr
-        memory_size = 2048
-        minibatch_size = 64
-        c1 = 0.5
-        c2 = 0
-        kl_threshold = 0.15
-        env_name = env_name
-        parameters_hardshare = False
-        early_stop = False
-        cal_total_loss = False
-        max_grad_norm = 0.5
-        seed = 123456
 
-        # SumoEnv specific params for debug
-        sumo_driver_flexibility_prob = 0.5
-        sumo_max_toll_value = 10.0
-        sumo_use_gui = False
+        # Debug configuration
+        config = {
+            "actor_lr": 1e-4,
+            "critic_lr": 3e-4,
+            "gamma": 0.99,
+            "lam": 0.95,
+            "eps_clip": 0.2,
+            "max_iterations": 5_000,  # Increased for complete episodes
+            "k_epochs": 5,
+            "hidden_dim": 32,
+            "layer_num": 3,
+            "memory_size": 512,  # Larger memory for longer episodes
+            "minibatch_size": 32,
+            "c1": 1.0,
+            "c2": 0.01,
+            "kl_threshold": 0.15,
+            "early_stop": False,
+            "cal_total_loss": True,
+            "max_grad_norm": 0.5,
+            "parameters_hardshare": True,
+            "seed": 42,
+            # MORL parameters
+            "alpha": alpha,
+            "beta": beta,
+            "gamma_penalty": gamma_penalty,
+            # Environment parameters
+            "sumo_driver_flexibility_prob": 0.2,
+            "sumo_max_toll_value": 10.0,
+            "sumo_use_gui": use_gui,
+            "sumo_sim_duration": 1800,  # 30 minutes
+            "sumo_num_time_slots": 6,   # 5-minute slots
+        }
 
-        wandb.config.update(
-            {
-                "actor_lr": actor_lr,
-                "critic_lr": critic_lr,
-                "gamma": gamma,
-                "lambda": lamb,
-                "eps_clip": eps_clip,
-                "max_training_iter": max_training_iter,
-                "k_epochs": k_epochs,
-                "hidden_cell_dim": num_cells,
-                "layer_num": layer_num,
-                "memory_size": memory_size,
-                "minibatch_size": minibatch_size,
-                "c1": c1,
-                "c2": c2,
-                "kl_threshold": kl_threshold,
-                "env_name": env_name,
-                "early_stop": early_stop,
-                "parameters_hardshare": parameters_hardshare,
-                "early_stop": early_stop,
-                "cal_total_loss": cal_total_loss,
-                "max_grad_norm": max_grad_norm,
-                "seed": seed,
-                # Add SumoEnv params to wandb config for debug
-                "sumo_driver_flexibility_prob": sumo_driver_flexibility_prob,
-                "sumo_max_toll_value": sumo_max_toll_value,
-                "sumo_use_gui": sumo_use_gui,
-                "experiment_name": experiment_name,
-            },
-            allow_val_change=True,
-        )
+        wandb.config.update(config)
     else:
         run = wandb.init()
-        gamma = wandb.config.gamma
-        lamb = wandb.config.lam
-        k_epochs = wandb.config.k_epochs
-        actor_lr = wandb.config.actor_lr
-        critic_lr = wandb.config.critic_lr
-        memory_size = wandb.config.memory_size
-        minibatch_size = wandb.config.minibatch_size
-        c1 = wandb.config.c1
-        c2 = wandb.config.c2
-        kl_threshold = wandb.config.kl_threshold
-        # env_name = wandb.config.env_name # This line is causing the error, comment out
-        experiment_name = wandb.config.get(
-            "experiment_name", "SumoPPOSweepRun"
-        )  # Get experiment name or default
-        parameters_hardshare = wandb.config.parameters_hardshare
-        early_stop = wandb.config.early_stop
-        cal_total_loss = wandb.config.cal_total_loss
-        max_grad_norm = wandb.config.max_grad_norm
-        seed = wandb.config.seed
-        eps_clip = wandb.config.eps_clip
-        num_cells = wandb.config.hidden_dim
-        layer_num = wandb.config.layer_num
-        max_training_iter = wandb.config.max_iterations
-        seed = wandb.config.seed
+        config = dict(wandb.config)
 
-        # SumoEnv specific params from wandb.config for sweep
-        sumo_driver_flexibility_prob = wandb.config.get(
-            "sumo_driver_flexibility_prob", 0.5
-        )
-        sumo_max_toll_value = wandb.config.get("sumo_max_toll_value", 10.0)
-        sumo_use_gui = wandb.config.get("sumo_use_gui", False)
+    # Extract configuration
+    gamma = config["gamma"]
+    lamb = config["lam"]
+    k_epochs = config["k_epochs"]
+    actor_lr = config["actor_lr"]
+    critic_lr = config.get("critic_lr", actor_lr)
+    memory_size = config["memory_size"]
+    minibatch_size = config["minibatch_size"]
+    c1 = config["c1"]
+    c2 = config["c2"]
+    kl_threshold = config["kl_threshold"]
+    early_stop = config["early_stop"]
+    cal_total_loss = config["cal_total_loss"]
+    max_grad_norm = config["max_grad_norm"]
+    parameters_hardshare = config["parameters_hardshare"]
+    seed = config["seed"]
+    eps_clip = config["eps_clip"]
+    num_cells = config["hidden_dim"]
+    layer_num = config["layer_num"]
+    max_training_iter = config["max_iterations"]
 
-    wandb.config.update({"implementation": "my_ppo"})
-    # wandb.define_metric("episode_reward", summary="mean")
-    # wandb.define_metric("KL_approx", summary="mean")
+    # MORL parameters
+    alpha = config["alpha"]
+    beta = config["beta"]
+    gamma_penalty = config["gamma_penalty"]
 
-    # Using render_mode slow the training process down
-    # env = gym.make(env_name) # Commented out for SumoEnv
-    # recording_env = gym.make(env_name, render_mode = 'rgb_array_list') # Commented out
+    # Environment parameters
+    sumo_driver_flexibility_prob = config["sumo_driver_flexibility_prob"]
+    sumo_max_toll_value = config["sumo_max_toll_value"]
+    sumo_use_gui = config.get("sumo_use_gui", use_gui)
+    sim_duration_seconds = config["sumo_sim_duration"]
+    num_time_slots = config["sumo_num_time_slots"]
+    time_slot_duration = sim_duration_seconds // num_time_slots
 
-    # Instantiate SumoEnv
-    # These paths assume ppo.py is in PPO-Single-File-Notebook-Implementation
-    # and SUMO files are in the parent directory (RL/)
-    sumo_config_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-
-    # Path to the .sumocfg file - adjust if necessary
-    # This path should be relative to the workspace root (RL/)
-    # or an absolute path.
-    # Based on sumo_env.py's main block, it looks for something like:
-    # "ITSC2020_CAV_impact/workspace/M50_simulation.sumo.cfg"
-    # Let's construct it from sumo_config_dir assuming ITSC2020_CAV_impact is a subdirectory
-    # sumo_cfg_file_path = os.path.join(sumo_config_dir, "ITSC2020_CAV_impact", "workspace", "M50_simulation.sumo.cfg")
-    # Basic check if the constructed path seems plausible, though os.path.exists might be better if run from the right place
-    # if not os.path.exists(sumo_cfg_file_path):
-    #     print(f"Warning: SUMO config file not found at {sumo_cfg_file_path}. Attempting default relative path.")
-    # Fallback to the relative path used in sumo_env.py's main, assuming ppo_sumo.py is run from RL/
-    # sumo_cfg_file_path = "ITSC2020_CAV_impact/workspace/M50_simulation.sumo.cfg"
-    # If ITSC2020_CAV_impact is not in the root, this will need manual adjustment by the user.
-
-    # More robust path detection assuming script is run from workspace root (RL)
+    # Find SUMO configuration file
     workspace_root = os.getcwd()
     sumo_cfg_file_path = os.path.join(
         workspace_root, "ITSC2020_CAV_impact", "workspace", "M50_simulation.sumo.cfg"
@@ -927,101 +1399,91 @@ def main(debug=False, experiment_name="SumoDynamicToll_PPO_Debug"):
 
     if not os.path.exists(sumo_cfg_file_path):
         print(f"Error: SUMO config file not found at '{sumo_cfg_file_path}'.")
-        print(
-            "Please ensure the M50_simulation.sumo.cfg file is correctly located at ITSC2020_CAV_impact/workspace/ within your project."
-        )
-        sys.exit(1)  # Exit if not found, as it's critical
-    else:
-        print(f"Using SUMO config file: {sumo_cfg_file_path}")
+        sys.exit(1)
 
-    sim_duration_seconds = (
-        1800  # 30 minutes (must match episode length expected by reward)
-    )
-    num_time_slots = 6  # e.g., for 30 minutes with 5-min slots
-    time_slot_duration = sim_duration_seconds // num_time_slots  # 300 seconds
+    print(f"Using SUMO config: {sumo_cfg_file_path}")
+    print(f"MORL Configuration: α={alpha}, β={beta}, γ={gamma_penalty}")
 
+    # Create environment with MORL parameters
     env = SumoEnv(
-        sumo_cfg_file=sumo_cfg_file_path,  # Pass the .sumocfg file path
-        sumo_gui=sumo_use_gui,  # Pass the configured GUI flag
+        sumo_cfg_file=sumo_cfg_file_path,
+        sumo_gui=sumo_use_gui,
         sim_max_steps=sim_duration_seconds,
         time_slot_duration=time_slot_duration,
-        driver_flexibility_prob=sumo_driver_flexibility_prob,  # Use configured value
-        max_toll_value=sumo_max_toll_value,  # Use configured value
+        driver_flexibility_prob=sumo_driver_flexibility_prob,
+        max_toll_value=sumo_max_toll_value,
         seed=seed,
-        verbose=True,  # Enable verbose output for debugging
+        alpha=alpha,
+        beta=beta,
+        gamma=gamma_penalty,
     )
 
-    # For now, skip video recording specific to gym.make environments
-    recording_env = None
-
-    # Seeding for evaluation purpose
-    # env.np_random = np.random.default_rng(seed) # SumoEnv handles its own seeding if necessary
+    # Set random seeds
     env.action_space.seed(seed)
     env.observation_space.seed(seed)
-
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    # Deterministic operations for CuDNN, it may impact performances
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
-    my_ppo = PPO(
-        gamma,
-        lamb,
-        eps_clip,
-        k_epochs,
-        env.observation_space,
-        env.action_space,
-        num_cells,
-        layer_num,
-        actor_lr,
-        critic_lr,
-        memory_size,
-        minibatch_size,
-        max_training_iter,
-        cal_total_loss,
-        c1,
-        c2,
-        early_stop,
-        kl_threshold,
-        parameters_hardshare,
-        max_grad_norm,
-        device,
+    # Create PPO agent
+    ppo_agent = PPO(
+        gamma=gamma,
+        lamb=lamb,
+        eps_clip=eps_clip,
+        K_epochs=k_epochs,
+        observation_space=env.observation_space,
+        action_space=env.action_space,
+        num_cells=num_cells,
+        layer_num=layer_num,
+        actor_lr=actor_lr,
+        critic_lr=critic_lr,
+        memory_size=memory_size,
+        minibatch_size=minibatch_size,
+        max_training_iter=max_training_iter,
+        cal_total_loss=cal_total_loss,
+        c1=c1,
+        c2=c2,
+        early_stop=early_stop,
+        kl_threshold=kl_threshold,
+        parameters_hardshare=parameters_hardshare,
+        max_grad_norm=max_grad_norm,
+        device=device,
     )
 
-    my_ppo.train(env)
-    # my_ppo.evaluate_recording(recording_env) # Commented out for now
+    # Train the agent
+    ppo_agent.train(env)
 
     env.close()
-    # if recording_env: # recording_env might be None
-    #    recording_env.close()
-    if recording_env is not None:
-        recording_env.close()
     run.finish()
 
 
-# main(debug=True, env_name='Taxi-v3')
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="PPO SUMO MORL Training")
+    parser.add_argument("--debug", action="store_true", help="Run in debug mode")
+    parser.add_argument("--morl-revenue", action="store_true", help="Run MORL with revenue focus")
+    parser.add_argument("--morl-balanced", action="store_true", help="Run MORL with balanced objectives")
+    parser.add_argument("--gui", action="store_true", help="Enable SUMO GUI")
 
-# %env "WANDB_NOTEBOOK_NAME" "PPO_GYM"
+    args = parser.parse_args()
 
-# --- Ensure sweep_configuration is updated for SumoEnv ---
-sweep_parameters = sweep_configuration["parameters"]
-
-# Remove env_name if it exists, as SumoEnv is directly instantiated
-if "env_name" in sweep_parameters:
-    del sweep_parameters["env_name"]
-
-# Add SumoEnv-specific parameters you want to tune
-# Example: sweeping driver_flexibility_prob and max_toll_value
-sweep_parameters["sumo_driver_flexibility_prob"] = {"values": [0.3, 0.5, 0.7]}
-sweep_parameters["sumo_max_toll_value"] = {"values": [5.0, 10.0, 15.0]}
-sweep_parameters["sumo_use_gui"] = {
-    "value": False  # Typically False for sweeps
-}
-# Add a general experiment name or identifier for sweep runs if desired
-sweep_parameters["experiment_name"] = {"value": "SumoPPOSweep"}
-
-
-sweep_id = wandb.sweep(sweep=sweep_configuration, project="SUMO-PPO-DynamicTolls")
-wandb.agent(sweep_id, function=lambda: main(debug=False), count=3)
+    if args.debug:
+        print("🚀 Running in DEBUG mode...")
+        main(debug=True, experiment_name="MORL_Debug", use_gui=args.gui)
+    elif args.morl_revenue:
+        print("💰 Running MORL with revenue focus...")
+        main(debug=True, experiment_name="MORL_Revenue_Focus", alpha=0.5, beta=0.1, gamma_penalty=0.01, use_gui=args.gui)
+    elif args.morl_balanced:
+        print("⚖️ Running MORL with balanced objectives...")
+        main(debug=True, experiment_name="MORL_Balanced", alpha=1.0, beta=0.05, gamma_penalty=0.01, use_gui=args.gui)
+    elif len(sys.argv) == 1 or (len(sys.argv) == 2 and args.gui):
+        if args.gui:
+            print("🔄 Running hyperparameter sweep with GUI (GUI will open for each trial if enabled in sweep config)...")
+        else:
+            print("🔄 Running hyperparameter sweep...")
+        sweep_id = wandb.sweep(sweep=sweep_configuration, project="MORL-DynamicTolling")
+        wandb.agent(sweep_id, function=lambda: main(debug=False, use_gui=args.gui), count=10)
+    else:
+        print("❓ Unknown argument combination. Use --debug, --morl-revenue, --morl-balanced, or run without args for sweep.")
+        print("   You can also add --gui to any of these commands.")

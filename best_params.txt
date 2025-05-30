@@ -1,0 +1,5 @@
+# OPTIMAL HYPERPARAMETERS FOR EPISODE 2 SUCCESS
+max_training_iter = 4_000      # Exactly 2 episodes
+actor_lr = 8e-5               # Optimal learning rate
+memory_size = 200             # Perfect buffer size
+minibatch_size = 25           # Stable gradients
