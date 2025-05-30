@@ -147,19 +147,18 @@ class SumoEnv:
                 )
                 return True
             except traci.TraCIException as e:
-                if (
-                    attempt > 5
-                ):  # Print warnings after several attempts even in performance modesumo
+                if attempt > 5:
                     print(
                         f"TraCI connection attempt {attempt + 1}/{max_retries} failed (port {self.port}): {e}. Retrying in {retry_delay}s..."
                     )
                 time.sleep(retry_delay)
-            except Exception as e:  # Catch other potential errors during traci.init
+            # Catch other potential errors during traci.init
+            except Exception as e:
                 print(
                     f"An unexpected error occurred during traci.init (port {self.port}): {e}"
                 )
-                time.sleep(retry_delay)  # Still retry for unexpected errors
-                continue  # Keep trying instead of breaking
+                time.sleep(retry_delay)
+                continue
 
         print(
             f"FAILED: Could not connect to TraCI on port {self.port} after {max_retries} attempts."
@@ -169,45 +168,6 @@ class SumoEnv:
             self.sumo_process.kill()
             self.sumo_process.wait()
         return False
-
-    def apply_toll_as_effort(self, edge_id, toll_value):
-        """
-        Applies a toll to an edge by setting its effort.
-        The 'effort' here is a placeholder. In a real scenario, this would
-        be derived from travel time + toll. For now, it's just the toll value.
-        This makes the edge less attractive if toll_value is high.
-        According to SUMO docs, effort is usually time in seconds.
-        A higher effort value means the edge is less preferred by routing algorithms.
-        """
-        if self.traci_connected and edge_id in traci.edge.getIDList():
-            try:
-                # For simplicity, we'll assume toll_value directly translates to effort.
-                # A more complex mapping might be: base_travel_time + penalty_factor * toll
-                # Here, we just set the effort. If vehicles are rerouting, they'll consider this.
-                # Minimum effort should ideally be > 0. Let's use max(1, toll_value).
-                effort = max(1.0, float(toll_value))
-                traci.edge.setEffort(edge_id, effort)
-                # if self.verbose: print(f"Applied toll (effort) {effort} to edge {edge_id}")
-            except traci.TraCIException as e:
-                print(f"Error applying toll to edge {edge_id}: {e}")
-        else:
-            if not self.traci_connected:
-                print(f"Cannot apply toll: TraCI not connected.")
-            # else:
-            # print(f"Cannot apply toll: Edge {edge_id} not found.")
-
-    def _apply_constant_tolls(self):
-        """
-        Applies the predefined constant toll to all designated toll edges.
-        """
-        if not self.toll_edge_ids:
-            print("No toll edges defined for applying constant tolls.")
-            return
-        for edge_id in self.toll_edge_ids:
-            self.apply_toll_as_effort(edge_id, self.max_toll_value)
-        print(
-            f"Applied constant toll (effort) {self.max_toll_value} to edges: {self.toll_edge_ids}"
-        )
 
     def reset(self):
         """
@@ -232,9 +192,6 @@ class SumoEnv:
         self.current_toll_profile = np.zeros(self.num_time_slots)
         self.shifted_vehicle_dispatch_queues = [[] for _ in range(self.num_time_slots)]
 
-        # Apply constant tolls at the beginning of the episode
-        self._apply_constant_tolls()
-
         return self._get_state(), {}
 
     def _get_state(self):
@@ -247,12 +204,6 @@ class SumoEnv:
         if not self.traci_connected:
             print("Warning: TraCI not connected in _get_state. Returning empty state.")
             return np.full(self.observation_space.shape, -1.0)  # Invalid state
-
-        # Calculate current time and slot information
-        # current_sim_time_sec = self.current_sim_step * self.sim_step_length # This is time *after* current step
-        # For state, it might be more intuitive to consider time *before* agent makes decision for *next* step
-        # However, departed_vehicles_log uses time_after_step. Let's be consistent.
-        effective_time_for_state = self.current_sim_step * self.sim_step_length
 
         # 1. Aggregate Departures Per Slot (So Far)
         departures_per_slot_so_far = np.zeros(self.num_time_slots)
@@ -272,10 +223,10 @@ class SumoEnv:
         )
 
         # 3. Normalize Current Slot Index
-        # current_slot_index uses effective_time_for_state (time at end of current step)
+        # current_slot_index uses time at end of current step
         # So if current_sim_step = 300 (end of step 300, time = 300s), we are about to enter slot 1 (300-599)
-        # but the actions based on this state will affect the *next* state.
-        # Let's use current_slot based on time *entering* this state for clarity.
+        # but the actions based on this state will affect the next state.
+        # Let's use current_slot based on time entering this state for clarity.
         time_at_start_of_current_step = (
             (self.current_sim_step - 1) * self.sim_step_length
             if self.current_sim_step > 0
@@ -307,24 +258,11 @@ class SumoEnv:
         state_vector = np.concatenate(
             [
                 departures_per_slot_so_far.astype(np.float32),
-                queued_vehicles_per_slot,  # Already float32
-                normalized_current_slot_array,  # Already float32
-                current_tolls,  # Now float32
+                queued_vehicles_per_slot,
+                normalized_current_slot_array,
+                current_tolls,
             ]
         )
-
-        if len(state_vector) != self.observation_dim:
-            # This should ideally not happen if logic is correct
-            print(
-                f"FATAL ERROR: State vector length {len(state_vector)} != observation_dim {self.observation_dim}. Padding/truncating."
-            )
-            # Fallback: Pad with zeros or truncate if length mismatch
-            # This indicates a bug in state construction or observation_dim calculation.
-            padded_state = np.zeros(self.observation_dim, dtype=np.float32)
-            actual_len = len(state_vector)
-            copy_len = min(actual_len, self.observation_dim)
-            padded_state[:copy_len] = state_vector[:copy_len]
-            return padded_state
 
         return state_vector
 
@@ -361,23 +299,20 @@ class SumoEnv:
 
         variance = np.var(departures_per_slot)
 
-        # Calculate revenue (revenue generation objective)
-        total_vehicles = np.sum(departures_per_slot)
+        # Calculate revenue
         revenue = 0.0
-        for slot_idx, (departures, toll) in enumerate(
-            zip(departures_per_slot, self.current_toll_profile)
-        ):
+        for departures, toll in zip(departures_per_slot, self.current_toll_profile):
             revenue += departures * toll * self.revenue_per_vehicle
 
         # Calculate excessive toll penalty
         avg_toll = np.mean(self.current_toll_profile)
         max_toll = np.max(self.current_toll_profile)
         excessive_toll_penalty = 0.0
-        if avg_toll > self.max_toll_value * 0.7:  # Penalty if average toll > 70% of max
+        if avg_toll > self.max_toll_value * 0.7:
+            # Penalty if reaches 70% if the max value
             excessive_toll_penalty = (avg_toll - self.max_toll_value * 0.7) ** 2
-        if (
-            max_toll > self.max_toll_value * 0.9
-        ):  # Additional penalty for very high tolls
+        if max_toll > self.max_toll_value * 0.9:
+            # Additional penalty for very high tolls
             excessive_toll_penalty += (max_toll - self.max_toll_value * 0.9) ** 2
 
         # Multi-objective reward calculation
