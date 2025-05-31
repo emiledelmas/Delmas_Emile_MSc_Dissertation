@@ -5,6 +5,7 @@ __pycache__/
 
 # Environments
 /venv/
+04_workspace/venv/
 .env
 .venv
 env/
@@ -63,13 +64,22 @@ render.txt
 # Figure_1.pdf
 
 # W&B
-/wandb/ # Ensure root level wandb is ignored
+/wandb/
 wandb/
 run-*/
 latest-run/
+04_workspace/generated_outputs/wandb/
 
 # OS-specific
 .DS_Store
 Thumbs.db
+
+# Generated outputs (now organized in 04_workspace/generated_outputs/)
+04_workspace/generated_outputs/*.png
+04_workspace/generated_outputs/*.pdf
+04_workspace/generated_outputs/*.csv
+04_workspace/generated_outputs/*.json
+04_workspace/generated_outputs/*.log
+04_workspace/generated_outputs/render.txt
 
 ITSC2020_CAV_impact/
