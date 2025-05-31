@@ -2,19 +2,10 @@
 __pycache__/
 *.py[cod]
 *$py.class
-
-# Environments
-/venv/
-04_workspace/venv/
-.env
-.venv
-env/
-venv.bak/
-ENV/
-
-# Distribution / packaging
+*.so
 .Python
 build/
+develop-eggs/
 dist/
 downloads/
 eggs/
@@ -30,55 +21,94 @@ wheels/
 *.egg
 MANIFEST
 
-# PyInstaller
-*.manifest
-*.spec
+# Virtual environments
+venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+.venv/
 
-# Pytest
-.pytest_cache/
-.coverage
-.coverage.*_.*
-htmlcov/
-.tox/
+# PyTorch models
+*.pth
+*.pt
+*.pkl
 
 # Jupyter Notebook
 .ipynb_checkpoints
 
-# VS Code
-.vscode/
+# IPython
+profile_default/
+ipython_config.py
 
-# PyCharm
-.idea/
+# Environment variables
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
 
-# SUMO/Script generated files
-*.log
-*.csv
-*.png
-*.pdf
-render.txt
+# SUMO simulation outputs (LARGE FILES)
+*.xml
+!*.sumo.cfg
+!*routes.rou.xml
+!*network.net.xml
+!*emitters.emi.xml
+!*detectors.det.xml
+!*detectors.poi.xml
+!*trafficlights.add.xml
+!*vtypes.add.xml
+!*outputs.add.xml
 
-# Specific files from project (if they are purely generated)
-# baseline_demand.csv  # You might want to commit this if it's a reference
-# baseline_demand_plot.png # You might want to commit this if it's a reference
-# mermaid-diagram-*.png
-# Figure_1.pdf
+# SUMO specific large output files
+*/output/*.xml
+*/output/*.out
+*/Results/*.xml
+*/Results/*.out
+edgedata.out.xml
+tripinfo.out.xml
+tripinfo.out_bck.xml
+loopsensordata.out.xml
+ssm.out.xml
+log.xml
 
-# W&B
-/wandb/
+# WandB logs
 wandb/
-run-*/
-latest-run/
-04_workspace/generated_outputs/wandb/
 
-# OS-specific
+# Large data files
+*.json
+!requirements.json
+!package.json
+
+# OS specific
 .DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
 Thumbs.db
 
-# Generated outputs (now organized in 04_workspace/generated_outputs/)
-04_workspace/generated_outputs/*.png
-04_workspace/generated_outputs/*.pdf
-04_workspace/generated_outputs/*.csv
-04_workspace/generated_outputs/*.json
-04_workspace/generated_outputs/*.log
-04_workspace/generated_outputs/render.txt
-04_workspace/ITS/ITSC2020_CAV_impact-master/
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Logs
+*.log
+
+# Temporary files
+*.tmp
+*.temp
+
+# Large archives
+*.tar.gz
+*.zip
+*.rar
+*.7z
+
+# Git submodules (if not needed)
+01_background_rl/PPO-Single-File-Notebook-Implementation/
+05_report/overleaf_report/
