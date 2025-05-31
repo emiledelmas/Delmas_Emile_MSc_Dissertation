@@ -1,0 +1,15 @@
+DFROUTER -n M50network.net.xml \
+-d M50_detectors.det.xml \
+-f M50_flows.csv \
+-o M50_routes.rou.xml \
+--time-factor 1 \
+--time-step 300 \
+--vtype true \
+--vtype-output dfrouter-vtypes.add.xml \
+--emitters-output M50_emitters.emi.xml \
+--detectors-poi-output M50_detectors.poi.xml \
+--keep-unfinished-routes False \
+--departlane best \
+--departpos random_free \
+--arrivalpos max \
+--departspeed max

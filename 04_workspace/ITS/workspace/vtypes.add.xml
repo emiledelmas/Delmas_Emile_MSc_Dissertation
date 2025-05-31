@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<!-- generated on 08/23/19 12:13:21 by Eclipse SUMO dfrouter Version 1.2.0
+<configuration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://sumo.dlr.de/xsd/dfrouterConfiguration.xsd">
+
+    <input>
+        <net-file value="M50network.net.xml"/>
+        <detector-files value="M50_detectors.det.xml"/>
+        <measure-files value="M50_flows.csv"/>
+    </input>
+
+    <output>
+        <routes-output value="M50_routes.rou.xml"/>
+        <emitters-output value="M50_emitters.emi.xml"/>
+        <vtype value="true"/>
+        <vtype-output value="vtypes.add.xml"/>
+    </output>
+
+    <processing>
+        <revalidate-routes value="true"/>
+        <keep-unfinished-routes value="true"/>
+        <time-factor value="1"/>
+        <time-step value="3600"/>
+    </processing>
+
+    <defaults>
+        <departlane value="best"/>
+        <departpos value="random_free"/>
+        <arrivalpos value="max"/>
+    </defaults>
+
+</configuration>
+-->
+
+<additional xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://sumo.dlr.de/xsd/additional_file.xsd">
+
+	<vType id="CAT4" vClass="truck" speedDev="0.05" carFollowModel="IDM" minGap="1" tau="1.0" sigma="0.05" probability="0.1">
+		<param key="has.rerouting.device" value="true"/>
+		<param key="device.rerouting.period" value="60"/>
+	</vType><!--  lcCooperative="0.5"  -->
+	<vType id="CAT2" vClass="truck" speedDev="0.05" carFollowModel="IDM" minGap="1.5" tau="1.0" sigma="0.05" lcStrategic="0.5" probability="0.1">
+		<param key="has.rerouting.device" value="true"/>
+		<param key="device.rerouting.period" value="60"/>
+	</vType><!--  lcCooperative="0.5"  -->
+	<vType id="HDT" vClass="truck" lcStrategic="0.5" probability="0.8">
+		<param key="has.rerouting.device" value="true"/>
+		<param key="device.rerouting.period" value="60"/>
+	</vType> <!-- latAlignment="center" />-->
+
+	<vType id="CAV4" vClass="passenger" speedDev="0.05" carFollowModel="IDM" minGap="1" tau="1.0" sigma="0.05" probability="0.1">
+		<param key="has.rerouting.device" value="true"/>
+		<param key="device.rerouting.period" value="60"/>
+	</vType><!--  lcCooperative="0.5"  -->
+	<vType id="CAV2" vClass="passenger" speedDev="0.05" carFollowModel="IDM" minGap="1.5" tau="1.0" sigma="0.05" lcStrategic="0.5" probability="0.1">
+		<param key="has.rerouting.device" value="true"/>
+		<param key="device.rerouting.period" value="60"/>
+	</vType><!--  lcCooperative="0.5"  -->
+	<vType id="HDC" vClass="passenger" tau="1.2" lcStrategic="0.5" probability="0.8">
+		<param key="has.rerouting.device" value="true"/>
+		<param key="device.rerouting.period" value="60"/>
+	</vType> <!-- latAlignment="center" />-->
+
+	<vTypeDistribution id="PKW" vTypes="HDC CAV2 CAV4"/>
+	<vTypeDistribution id="LKW" vTypes="HDT CAT2 CAT4"/>
+
+</additional>
+
+<!--<additional xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://sumo.dlr.de/xsd/additional_file.xsd">
+    <vType id="PKW" speedFactor="normc(1.00,0.10,0.20,2.00)" vClass="passenger" lcStrategic="0.5" lcCooperative="0.25" lcKeepRight="0.5"/>
+    <vType id="LKW" speedFactor="normc(1.00,0.10,0.20,2.00)" vClass="truck"/>
+</additional>-->
