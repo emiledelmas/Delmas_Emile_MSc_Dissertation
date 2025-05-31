@@ -81,5 +81,4 @@ Thumbs.db
 04_workspace/generated_outputs/*.json
 04_workspace/generated_outputs/*.log
 04_workspace/generated_outputs/render.txt
-
-ITSC2020_CAV_impact/
+04_workspace/ITS/ITSC2020_CAV_impact-master/
