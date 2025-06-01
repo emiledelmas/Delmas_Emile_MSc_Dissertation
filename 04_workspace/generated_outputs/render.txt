@@ -1,0 +1,192 @@
+\begin{minted}[frame=single, breaklines]{python} 
+import numpy as np
+import random
+import matplotlib.pyplot as plt
+\end{minted} 
+\begin{minted}[frame=single, breaklines]{python} 
+# Define the environment
+n_rows = 5
+n_cols = 4
+end_row, end_col = 3, 2
+
+# Initialize the reward table
+reward_table = np.full((n_rows, n_cols), -1)
+reward_table[end_row, end_col] = 10
+print("--- Reward Table ---")
+print(reward_table)
+# Initialize the Q-table
+q_table = np.zeros((n_rows, n_cols, 4))
+print("--- Q Table ---")
+print(q_table)
+
+\end{minted} 
+\begin{minted}[frame=single, breaklines]{python} 
+def get_next_step(state_row, state_col, action):
+    next_state_row, next_state_col = state_row, state_col
+    if action == 0: # up
+        next_state_row = max(state_row - 1, 0)
+    elif action == 1: # right
+        next_state_col = min(state_col + 1, n_cols - 1)
+    elif action == 2: # down
+        next_state_row = min(state_row + 1, n_rows - 1)
+    else: # left
+        next_state_col = max(state_col - 1, 0)
+    return (next_state_row, next_state_col)
+\end{minted} 
+\begin{minted}[frame=single, breaklines]{python} 
+import numpy as np
+import random
+import matplotlib.pyplot as plt
+
+# Assuming these functions and variables are defined elsewhere
+# n_rows, n_cols, end_row, end_col, q_table, reward_table, get_next_step
+
+N = 1000  # Number of episodes
+alpha = 0.1  # Learning rate
+gamma = 0.99  # Discount factor
+epsilon = 0.1  # Epsilon-greedy policy
+
+# List to store total reward for each episode
+rewards_per_episode = []
+
+for episode in range(N):
+    # Select a random initial state
+    state_row = random.randint(0, n_rows - 1)
+    state_col = random.randint(0, n_cols - 1)
+    total_reward = 0  # Initialize total reward for this episode
+
+    # while the goal state is not reached
+    while (state_row != end_row) or (state_col != end_col):
+        # Select an action using epsilon-greedy policy
+        if np.random.uniform(0, 1) < epsilon:
+            action = random.randint(0, 3)
+        else:
+            action = np.argmax(q_table[state_row, state_col, :])
+
+        # Get next state
+        next_state_row, next_state_col = get_next_step(state_row, state_col, action)
+
+        # Get reward for this step
+        reward = reward_table[next_state_row, next_state_col]
+        total_reward += reward  # Add to total reward for this episode
+
+        # Update Q-table
+        q_table[state_row, state_col, action] = q_table[state_row, state_col, action] + alpha * (reward + gamma * np.max(q_table[next_state_row, next_state_col, :]) - q_table[state_row, state_col, action])
+
+        # next state becomes the current state
+        state_row, state_col = next_state_row, next_state_col
+
+    # Store the total reward for this episode
+    rewards_per_episode.append(total_reward)
+
+# Plot the rewards per episode
+plt.figure(figsize=(10, 6))
+# take a 200 episode moving average to smooth out the curve
+rewards_per_episode = np.array(rewards_per_episode)
+rewards_per_episode = np.convolve(rewards_per_episode, np.ones(100)/100, mode='valid')
+plt.plot(rewards_per_episode)
+plt.xlabel('Episode')
+plt.ylabel('Moving average of rewards per 100 episodes')
+plt.grid(True)
+plt.savefig('rewards_per_episode.svg')
+plt.show()
+
+print(q_table)
+\end{minted} 
+\begin{minted}[frame=single, breaklines]{python} 
+# So for example, let's start from 1,1 and find the shortest path to 4,3
+action_dict = {
+    0: 'up',
+    1: 'right',
+    2: 'down',
+    3: 'left'
+}
+
+state_row, state_col = 1,1
+
+while (state_row != end_row) or (state_col != end_col):
+    action = np.argmax(q_table[state_row, state_col, :])
+    print(state_row, state_col, action_dict[action])
+    state_row, state_col = get_next_step(state_row, state_col, action)
+
+print(state_row, state_col)
+\end{minted} 
+\begin{minted}[frame=single, breaklines]{python} 
+# lets plot the heatmap
+import matplotlib.pyplot as plt
+
+fig, ax = plt.subplots()
+cax = ax.matshow(np.max(q_table, axis=2))
+fig.colorbar(cax)
+plt.savefig('heatmap.svg')
+plt.show()
+\end{minted} 
+\begin{minted}[frame=single, breaklines]{python} 
+import numpy as np
+import matplotlib.pyplot as plt
+
+# Define the arrow directions (assuming q_table and end_row/end_col are defined)
+# q_table should be a 3D array with shape (n_rows, n_cols, 4)
+# where the third dimension corresponds to the 4 possible actions.
+
+arrow_directions = np.argmax(q_table, axis=2)
+print(arrow_directions)
+
+# Define the action directions
+action_dict = {
+    0: 'up',     # Up corresponds to 90 degrees (y direction positive upwards)
+    1: 'right',  # Right corresponds to 0 degrees
+    2: 'down',   # Down corresponds to -90 degrees (y direction positive downwards)
+    3: 'left'    # Left corresponds to 180 degrees
+}
+
+# Create a grid of coordinates
+x = np.arange(0, n_cols)
+y = np.arange(0, n_rows)
+X, Y = np.meshgrid(x, y)
+
+# Create a figure and axis
+fig, ax = plt.subplots()
+
+# Dictionary to map action numbers to angles (in degrees)
+angle_dict = {
+    0: 90,   # Up
+    1: 0,    # Right
+    2: -90,  # Down
+    3: 180   # Left
+}
+
+# Plot the arrows using the angle_dict
+for i in range(n_rows):
+    for j in range(n_cols):
+        if (i == end_row) and (j == end_col):
+            continue
+        direction = arrow_directions[i, j]
+        angle = angle_dict[direction]
+
+        # Use cos and sin to get arrow direction based on the angle
+        dx = 0.25 * np.cos(np.radians(angle))
+        dy = 0.25 * np.sin(np.radians(angle))
+
+        ax.arrow(j, i, dx, dy, head_width=0.1, head_length=0.1)
+
+# Set the axis limits
+ax.set_xlim([-0.5, n_cols-0.5])
+ax.set_ylim([-0.5, n_rows-0.5])
+
+# Set the tick labels
+ax.set_xticks(np.arange(n_cols))
+ax.set_yticks(np.arange(n_rows))
+ax.set_xticklabels(np.arange(n_cols))
+ax.set_yticklabels(np.arange(n_rows))
+
+# Set the grid lines
+ax.grid(True)
+
+# Invert the y-axis to have (0,0) in the bottom-left corner
+ax.invert_yaxis()
+
+# Show the plot
+plt.show()
+
+\end{minted} 

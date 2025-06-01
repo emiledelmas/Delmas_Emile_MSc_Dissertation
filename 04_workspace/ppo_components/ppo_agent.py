@@ -224,7 +224,41 @@ class PPO:
                     )
                     log_data = {"episode_reward": self._episode_reward}
                     log_data.update(demand_log_data)
-                    print(f"DEBUG: Successfully extracted {len(demand_log_data)} demand metrics")
+
+                    # Add revenue and driver behavior metrics from environment info
+                    # We need to get the final episode info before reset
+                    episode_info_metrics = {
+                        # Revenue metrics
+                        "revenue/cumulative_revenue": info.get("cumulative_revenue", 0.0),
+                        "revenue/total_revenue": info.get("total_revenue", 0.0),
+                        "revenue/revenue_per_vehicle": info.get("revenue_per_vehicle", 0.0),
+
+                        # Driver behavior metrics
+                        "driver_behavior/total_vehicles_shifted": info.get("total_vehicles_shifted", 0),
+                        "driver_behavior/total_vehicles_emitted": info.get("total_vehicles_emitted", 0),
+                        "driver_behavior/shift_rate": info.get("shift_rate", 0.0),
+                        "driver_behavior/total_toll_savings": info.get("total_toll_savings", 0.0),
+                        "driver_behavior/avg_toll_savings_per_shift": info.get("avg_toll_savings_per_shift", 0.0),
+
+                        # Policy effectiveness
+                        "policy/toll_variance": info.get("toll_variance", 0.0),
+                        "policy/toll_range": info.get("toll_range", 0.0),
+                        "policy/max_toll": info.get("max_toll", 0.0),
+                        "policy/min_toll": info.get("min_toll", 0.0),
+
+                        # MORL parameters
+                        "morl/alpha": info.get("morl_alpha", 0.0),
+                        "morl/beta": info.get("morl_beta", 0.0),
+                        "morl/gamma": info.get("morl_gamma", 0.0),
+
+                        # Episode summary metrics
+                        "episode/total_departures": info.get("total_departures", 0),
+                        "episode/demand_variance": info.get("demand_variance", 0.0),
+                        "episode/avg_toll": info.get("avg_toll", 0.0),
+                    }
+
+                    log_data.update(episode_info_metrics)
+                    print(f"DEBUG: Successfully extracted {len(demand_log_data)} demand metrics and {len(episode_info_metrics)} episode info metrics")
                 except Exception as e:
                     print(f"Warning: Could not extract demand data: {e}")
                     import traceback

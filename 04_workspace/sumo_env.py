@@ -66,6 +66,13 @@ class SumoEnv:
         self.shifted_vehicle_dispatch_queues = [[] for _ in range(self.num_time_slots)]
         self.total_revenue = 0.0
 
+        # Enhanced tracking for driver behavior and revenue
+        self.total_vehicles_shifted = 0
+        self.total_vehicles_emitted = 0
+        self.step_revenue_log = []  # Track revenue per step
+        self.shift_decisions_log = []  # Track shifting decisions per step
+        self.toll_savings_log = []  # Track toll savings from shifts
+
         # Observation space: departures per slot + queued vehicles + current slot + toll profile
         self.observation_dim = (3 * self.num_time_slots) + 1
         obs_low = np.full(self.observation_dim, -np.inf, dtype=np.float32)
@@ -191,6 +198,13 @@ class SumoEnv:
         # Re-initialize toll profile and dispatch queues
         self.current_toll_profile = np.zeros(self.num_time_slots)
         self.shifted_vehicle_dispatch_queues = [[] for _ in range(self.num_time_slots)]
+
+        # Reset enhanced tracking variables
+        self.total_vehicles_shifted = 0
+        self.total_vehicles_emitted = 0
+        self.step_revenue_log = []
+        self.shift_decisions_log = []
+        self.toll_savings_log = []
 
         return self._get_state(), {}
 
@@ -397,6 +411,13 @@ class SumoEnv:
         # Post-simulation step activities
         time_after_step = self.current_sim_step * self.sim_step_length
         num_shifted_away_this_step = 0
+        total_toll_savings_this_step = 0.0
+        shift_decisions_this_step = {
+            "considered_for_shift": 0,
+            "eligible_for_shift": 0,
+            "actually_shifted": 0,
+            "toll_differential_sum": 0.0,
+        }
 
         # Process newly emitted vehicles for shifting
         try:
@@ -405,6 +426,9 @@ class SumoEnv:
             sumo_emitted_ids_this_step = list(traci.simulation.getDepartedIDList())
         except traci.TraCIException:
             sumo_emitted_ids_this_step = []
+
+        # Track total vehicles emitted
+        self.total_vehicles_emitted += len(sumo_emitted_ids_this_step)
 
         if self.time_slot_duration > 0 and sumo_emitted_ids_this_step:
             current_slot_of_departure = int(time_after_step / self.time_slot_duration)
@@ -416,6 +440,9 @@ class SumoEnv:
             # Process vehicle shifting decisions
             vehicles_actually_emitted = list(sumo_emitted_ids_this_step)
             for veh_id in vehicles_actually_emitted:
+                # Count all vehicles considered for flexibility decision
+                shift_decisions_this_step["considered_for_shift"] += 1
+
                 if random.random() < self.driver_flexibility_prob:
                     if next_slot_for_shifting < self.num_time_slots:
                         try:
@@ -426,7 +453,11 @@ class SumoEnv:
                                 next_slot_for_shifting
                             ]
 
+                            toll_differential = toll_current_slot - toll_next_slot
+                            shift_decisions_this_step["toll_differential_sum"] += toll_differential
+
                             if toll_next_slot < toll_current_slot:
+                                shift_decisions_this_step["eligible_for_shift"] += 1
                                 saving_abs = toll_current_slot - toll_next_slot
                                 prob_shift = min(
                                     saving_abs / (self.max_toll_value + 1e-6), 1.0
@@ -448,10 +479,19 @@ class SumoEnv:
                                     ].append(vehicle_to_store)
                                     traci.vehicle.remove(veh_id)
                                     num_shifted_away_this_step += 1
+                                    total_toll_savings_this_step += saving_abs
+                                    shift_decisions_this_step["actually_shifted"] += 1
                                     if veh_id in sumo_emitted_ids_this_step:
                                         sumo_emitted_ids_this_step.remove(veh_id)
                         except (IndexError, traci.TraCIException):
                             pass
+
+        # Update cumulative tracking
+        self.total_vehicles_shifted += num_shifted_away_this_step
+
+        # Log shifting data for this step
+        self.shift_decisions_log.append(shift_decisions_this_step)
+        self.toll_savings_log.append(total_toll_savings_this_step)
 
         # Log actual departures
         actual_departures_this_step = num_dispatched_this_step + len(
@@ -460,6 +500,12 @@ class SumoEnv:
         self.departed_vehicles_log.append(
             (time_after_step, actual_departures_this_step)
         )
+
+        # Calculate and log revenue for this step
+        current_slot_idx = int((time_after_step - self.sim_step_length) / self.time_slot_duration) if self.time_slot_duration > 0 else 0
+        current_slot_idx = max(0, min(current_slot_idx, self.num_time_slots - 1))
+        step_revenue = actual_departures_this_step * self.current_toll_profile[current_slot_idx] * self.revenue_per_vehicle
+        self.step_revenue_log.append(step_revenue)
 
         observation = self._get_state()
         reward = self._calculate_reward()
@@ -498,6 +544,42 @@ class SumoEnv:
                 if self.time_slot_duration > 0
             ),
             "avg_toll": np.mean(self.current_toll_profile),
+
+            # Enhanced revenue metrics
+            "cumulative_revenue": sum(self.step_revenue_log),
+            "revenue_per_vehicle": sum(self.step_revenue_log) / max(sum(entry[1] for entry in self.departed_vehicles_log), 1),
+            "step_revenue": step_revenue,
+
+            # Driver behavior metrics
+            "total_vehicles_shifted": self.total_vehicles_shifted,
+            "total_vehicles_emitted": self.total_vehicles_emitted,
+            "shift_rate": self.total_vehicles_shifted / max(self.total_vehicles_emitted, 1),
+            "vehicles_shifted_this_step": num_shifted_away_this_step,
+            "vehicles_emitted_this_step": len(sumo_emitted_ids_this_step) + num_dispatched_this_step,
+
+            # Toll savings and efficiency metrics
+            "total_toll_savings": sum(self.toll_savings_log),
+            "avg_toll_savings_per_shift": sum(self.toll_savings_log) / max(self.total_vehicles_shifted, 1),
+            "toll_savings_this_step": total_toll_savings_this_step,
+
+            # Shifting decision breakdown (current step)
+            "considered_for_shift": shift_decisions_this_step["considered_for_shift"],
+            "eligible_for_shift": shift_decisions_this_step["eligible_for_shift"],
+            "actually_shifted": shift_decisions_this_step["actually_shifted"],
+            "shift_consideration_rate": shift_decisions_this_step["considered_for_shift"] / max(len(sumo_emitted_ids_this_step) + num_dispatched_this_step, 1),
+            "shift_eligibility_rate": shift_decisions_this_step["eligible_for_shift"] / max(shift_decisions_this_step["considered_for_shift"], 1),
+            "shift_success_rate": shift_decisions_this_step["actually_shifted"] / max(shift_decisions_this_step["eligible_for_shift"], 1),
+
+            # Policy effectiveness metrics
+            "max_toll": np.max(self.current_toll_profile),
+            "min_toll": np.min(self.current_toll_profile),
+            "toll_variance": np.var(self.current_toll_profile),
+            "toll_range": np.max(self.current_toll_profile) - np.min(self.current_toll_profile),
+
+            # MORL component breakdown (if at episode end)
+            "morl_alpha": self.alpha,
+            "morl_beta": self.beta,
+            "morl_gamma": self.gamma,
         }
 
         return observation, reward, terminated, truncated, info
