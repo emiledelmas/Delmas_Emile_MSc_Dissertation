@@ -429,9 +429,9 @@ class SumoEnv:
                 slot_revenue = 0.0
             self.step_revenue_log.append(slot_revenue)
 
-        except traci.TraCIException as e:
+        except (traci.TraCIException, traci.exceptions.FatalTraCIError) as e:
             self.traci_connected = False
-            print(f"ERROR: TraCIException during simulation step: {e}. Closing environment.")
+            print(f"ERROR: TraCI error during simulation step: {e}. Closing environment.")
             self.close()
             return np.full(self.observation_space.shape, -1.0), 0.0, True, False, {"error": f"TraCI error during step: {e}"}
 
@@ -503,10 +503,14 @@ class SumoEnv:
 
             # Set effort on toll edges
             for edge_id in self.toll_edge_ids:
-                # Base effort is travel time, add toll as additional cost
-                base_effort = traci.edge.getTraveltime(edge_id)
-                total_effort = base_effort + toll_value * 10  # Scale toll for routing
-                traci.edge.setEffort(edge_id, total_effort)
+                try:
+                    # Base effort is travel time, add toll as additional cost
+                    base_effort = traci.edge.getTraveltime(edge_id)
+                    total_effort = base_effort + toll_value * 10  # Scale toll for routing
+                    traci.edge.setEffort(edge_id, total_effort)
+                except (traci.TraCIException, traci.exceptions.FatalTraCIError):
+                    # Skip this edge if TraCI call fails
+                    continue
 
             # Implement driver shifting logic using the full toll profile
             self._shift_vehicles_based_on_tolls(self.current_toll_profile, current_slot_idx)
@@ -529,7 +533,11 @@ class SumoEnv:
 
         try:
             # Get vehicles about to depart (loaded but not yet departed)
-            loaded_vehicles = traci.vehicle.getLoadedIDList()
+            try:
+                loaded_vehicles = traci.vehicle.getLoadedIDList()
+            except (traci.TraCIException, traci.exceptions.FatalTraCIError):
+                # If we can't get loaded vehicles, skip shifting
+                return
 
             # Process a reasonable number of vehicles
             vehicles_to_process = loaded_vehicles[:min(10, len(loaded_vehicles))]
