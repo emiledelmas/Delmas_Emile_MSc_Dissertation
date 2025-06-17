@@ -30,7 +30,10 @@ class PPOBuffer:
         self.lam = lam
 
     def push(self, obs, act, rew, val, logp):
-        assert self.idx < self.capacity
+        if self.idx >= self.capacity:
+            print(f"Warning: Buffer full (idx={self.idx}, capacity={self.capacity}). Skipping experience.")
+            return
+
         self.obs_buf[self.idx] = obs
         self.act_buf[self.idx] = act
         self.rew_buf[self.idx] = rew
@@ -63,6 +66,27 @@ class PPOBuffer:
         self.rtg_buf[path_slice] = self.adv_buf[path_slice] + self.val_buf[path_slice]
 
         self.path_idx = self.idx
+
+    def get_all(self):
+        """
+        Returns all data from the buffer as a dictionary of numpy arrays.
+        Handles partially full buffers.
+        """
+        path_slice = slice(0, self.idx)
+
+        # Normalize advantage buffer before returning
+        adv_mean = np.mean(self.adv_buf[path_slice])
+        adv_std = np.std(self.adv_buf[path_slice]) + 1e-8
+        self.adv_buf[path_slice] = (self.adv_buf[path_slice] - adv_mean) / adv_std
+
+        return dict(
+            obs=self.obs_buf[path_slice],
+            act=self.act_buf[path_slice],
+            rtg=self.rtg_buf[path_slice],
+            adv=self.adv_buf[path_slice],
+            logp=self.logp_buf[path_slice],
+            val=self.val_buf[path_slice],
+        )
 
     def sample(self, minibatch_size, device):
         """This method sample a list of minibatches from the memory
@@ -109,4 +133,7 @@ class PPOBuffer:
 
     def reset(self):
         # reset the index
+        self.idx, self.path_idx = 0, 0
+
+    def clear_memory(self):
         self.idx, self.path_idx = 0, 0

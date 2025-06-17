@@ -1,0 +1,22 @@
+M50 TRAFFIC CONGESTION ANALYSIS - DEMO RESULTS
+==================================================
+
+Analysis Period: 0.0h to 23.5h
+Road Segments Analyzed: 30
+Average Congestion Score: 0.239
+Peak Congestion Time: 8:00
+Peak Congestion Level: 0.586
+
+TOP 5 MOST CONGESTED SEGMENTS:
+1. 106130759.2437: 0.376
+2. 332655578: 0.376
+3. 106130759.2098: 0.371
+4. 106130759.1868: 0.354
+5. 429432925: 0.352
+
+CONGESTION LEGEND:
+0.0-0.2: Free Flow (Green)
+0.2-0.4: Light Traffic (Yellow-Green)
+0.4-0.6: Moderate Congestion (Yellow)
+0.6-0.8: Heavy Congestion (Orange)
+0.8-1.0: Severe Congestion (Red)

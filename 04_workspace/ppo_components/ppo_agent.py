@@ -10,6 +10,7 @@ from tqdm.notebook import tnrange
 from gymnasium.spaces import Box, Discrete
 from gymnasium.wrappers.record_video import RecordVideo
 import os
+import torch.nn as nn
 
 from .ppo_buffer import PPOBuffer
 from .ppo_networks import Actor_Critic_net
@@ -40,6 +41,7 @@ class PPO:
         parameters_hardshare,
         max_grad_norm,
         device,
+        use_wandb: bool = True,
     ):
         """Init
 
@@ -59,6 +61,7 @@ class PPO:
             kl_threshold (float): approx kl divergence, use for early stop
             parameters_hardshare (bool): whether to share the first two layers of actor and critic
             device (_type_): tf device
+            use_wandb (bool): whether to initialize wandb logging
 
         """
         self.gamma = gamma
@@ -86,6 +89,12 @@ class PPO:
         self._last_obs = None
         self._episode_reward = 0
         self._early_stop_count = 0
+
+        # MORL stability tracking
+        self._reward_history = []
+        self._reward_std_threshold = 5.0  # Flag if reward std exceeds this
+        self._episode_reward_sum = 0.0
+        self._training_stability_check = True
 
         # Initialize SUMO experiment logger
         self.sumo_logger = SumoExperimentLogger()
@@ -144,14 +153,30 @@ class PPO:
 
         self.device = device
 
-        # Monitor weights and gradients - handle both shared and separate parameter cases
-        if parameters_hardshare:
-            # For shared parameters, watch the entire actor_critic network
-            wandb.watch(self.actor_critic, log="all", log_freq=1000)
-        else:
-            # For separate parameters, watch actor and critic separately
-            wandb.watch(self.actor_critic.actor, log="all", log_freq=1000, idx=1)
-            wandb.watch(self.actor_critic.critic, log="all", log_freq=1000, idx=2)
+        if use_wandb:
+            # Monitor weights and gradients - handle both shared and separate parameter cases
+            if parameters_hardshare:
+                # For shared parameters, watch the entire actor_critic network
+                wandb.watch(self.actor_critic, log="all", log_freq=1000)
+            else:
+                # For separate parameters, watch actor and critic separately
+                wandb.watch(self.actor_critic.actor, log="all", log_freq=1000, idx=1)
+                wandb.watch(self.actor_critic.critic, log="all", log_freq=1000, idx=2)
+
+    def get_metrics(self) -> dict:
+        """
+        Returns a dictionary of the last recorded PPO metrics.
+        """
+        if hasattr(self, '_last_losses'):
+            return self._last_losses
+        # Return empty values if no losses have been recorded yet
+        return {
+            "actor_loss": 0,
+            "critic_loss": 0,
+            "entropy_loss": 0,
+            "total_loss": 0,
+            "kl_div": 0,
+        }
 
     def roll_out(self, env):
         """rollout for experience
@@ -216,6 +241,19 @@ class PPO:
 
                 self.memory.GAE_cal(last_value)
 
+                # MORL stability monitoring
+                self._reward_history.append(self._episode_reward)
+                if len(self._reward_history) > 10:
+                    self._reward_history.pop(0)  # Keep last 10 episodes
+
+                # Check for reward instability (could indicate MORL problems)
+                if len(self._reward_history) >= 3:
+                    reward_std = np.std(self._reward_history)
+                    reward_mean = np.mean(self._reward_history)
+                    if reward_std > self._reward_std_threshold:
+                        print(f"WARNING: High reward variance detected - std={reward_std:.2f}, mean={reward_mean:.2f}")
+                        print(f"Recent rewards: {[f'{r:.2f}' for r in self._reward_history[-5:]]}")
+
                 # FIXED: Extract demand data BEFORE reset while data is still available
                 print(f"DEBUG: About to extract demand data for episode {self.episode_count}")
                 try:
@@ -226,235 +264,169 @@ class PPO:
                     log_data.update(demand_log_data)
 
                     # Add revenue and driver behavior metrics from environment info
-                    # We need to get the final episode info before reset
-                    episode_info_metrics = {
-                        # Revenue metrics
-                        "revenue/cumulative_revenue": info.get("cumulative_revenue", 0.0),
-                        "revenue/total_revenue": info.get("total_revenue", 0.0),
-                        "revenue/revenue_per_vehicle": info.get("revenue_per_vehicle", 0.0),
+                    if info:
+                        log_data.update({
+                            'total_departures': info.get('total_departures', 0),
+                            'demand_variance': info.get('demand_variance', 0),
+                            'total_revenue': info.get('total_revenue', 0),
+                            'num_vehicles_shifted': info.get('num_vehicles_shifted', 0)
+                        })
 
-                        # Driver behavior metrics
-                        "driver_behavior/total_vehicles_shifted": info.get("total_vehicles_shifted", 0),
-                        "driver_behavior/total_vehicles_emitted": info.get("total_vehicles_emitted", 0),
-                        "driver_behavior/shift_rate": info.get("shift_rate", 0.0),
-                        "driver_behavior/total_toll_savings": info.get("total_toll_savings", 0.0),
-                        "driver_behavior/avg_toll_savings_per_shift": info.get("avg_toll_savings_per_shift", 0.0),
-
-                        # Policy effectiveness
-                        "policy/toll_variance": info.get("toll_variance", 0.0),
-                        "policy/toll_range": info.get("toll_range", 0.0),
-                        "policy/max_toll": info.get("max_toll", 0.0),
-                        "policy/min_toll": info.get("min_toll", 0.0),
-
-                        # MORL parameters
-                        "morl/alpha": info.get("morl_alpha", 0.0),
-                        "morl/beta": info.get("morl_beta", 0.0),
-                        "morl/gamma": info.get("morl_gamma", 0.0),
-
-                        # Episode summary metrics
-                        "episode/total_departures": info.get("total_departures", 0),
-                        "episode/demand_variance": info.get("demand_variance", 0.0),
-                        "episode/avg_toll": info.get("avg_toll", 0.0),
-                    }
-
-                    log_data.update(episode_info_metrics)
-                    print(f"DEBUG: Successfully extracted {len(demand_log_data)} demand metrics and {len(episode_info_metrics)} episode info metrics")
+                    wandb.log(log_data)
                 except Exception as e:
-                    print(f"Warning: Could not extract demand data: {e}")
-                    import traceback
-                    traceback.print_exc()
+                    print(f"ERROR: Failed to log demand data - {e}")
 
-                # NOW reset the environment (this clears the departed_vehicles_log)
-                self._last_obs, _ = env.reset()
-
-                wandb.log(log_data, step=self.global_step)
-
+                self._last_obs, _ = env.reset() # Reset env
+                print(f"Episode {self.episode_count} finished, reward {self._episode_reward:.2f}")
+                self._episode_reward = 0
                 self.episode_count += 1
 
-                print(
-                    f"WANDB LOG: Logging episode_reward: {self._episode_reward} at global_step: {self.global_step}"
-                )  # DEBUG PRINT
-
-                self._episode_reward = 0
-
-        with torch.no_grad():
-            input_tensor = (
-                torch.tensor(next_obs, dtype=torch.float32, device=self.device)
-                if self.continous_observation
-                else torch.tensor(next_obs, dtype=torch.long, device=self.device)
-            )
-            last_value = self.actor_critic.get_value(input_tensor)
-        self.memory.GAE_cal(last_value)
-
     def evaluate_recording(self, env):
-        self.actor_critic.eval()
+        """Evaluate and record one episode"""
+        output_dir = "videos"
+        if not os.path.exists(output_dir):
+            os.makedirs(output_dir)
 
-        env_name = env.spec.id
+        # Create a new environment instance for recording
+        video_env = RecordVideo(
+            env,
+            f"{output_dir}/ppo_episode_{self.episode_count}",
+            episode_trigger=lambda x: True,  # Record the whole episode
+            name_prefix=f"eval-ep{self.episode_count}"
+        )
 
-        video_folder = os.path.join(wandb.run.dir, "videos")
-
-        env = RecordVideo(env, video_folder, name_prefix=env_name)
-
-        obs, _ = env.reset()
-
+        obs, _ = video_env.reset()
         done = False
-
-        action_shape = env.action_space.shape
-
+        total_reward = 0
         while not done:
-            obs_tensor = torch.tensor(
-                obs, dtype=torch.float32, device=self.device
-            ).unsqueeze(0)
             with torch.no_grad():
-                action, _, _ = self.actor_critic.act(obs_tensor)
+                action, _, _ = self.actor_critic.act(torch.tensor(obs, dtype=torch.float32, device=self.device).unsqueeze(0))
 
             if self.continous_action:
-                action = action.cpu().numpy().reshape(action_shape)
+                action = action.cpu().numpy()
             else:
                 action = action.item()
-            next_obs, reward, terminated, truncated, _ = env.step(action)
+
+            obs, reward, terminated, truncated, info = video_env.step(action)
             done = terminated or truncated
-            obs = next_obs
+            total_reward += reward
 
-        mp4_files = [file for file in os.listdir(video_folder) if file.endswith(".mp4")]
-
-        for mp4_file in mp4_files:
-            wandb.log(
-                {"Episode_recording": wandb.Video(os.path.join(video_folder, mp4_file))}
-            )
-
-        env.close()
+        video_env.close()
+        print(f"Evaluation episode {self.episode_count} finished, reward: {total_reward:.2f}. Video saved.")
+        return total_reward
 
     def compute_loss(self, data):
-        """compute the loss of state value, policy and entropy
-
-        Args:
-            data (List[Dict]): minibatch with experience
-
-        Returns:
-            actor_loss : policy loss
-            critic_loss : value loss
-            entropy_loss : mean entropy of action distribution
-        """
-        observations, actions, logp_old = data["obs"], data["act"], data["logp"]
-        advs, rtgs = data["adv"], data["rtg"]
-
-        # Calculate the pi_theta (a_t|s_t)
-        entropy, logp, values = self.actor_critic.logprob_ent_from_state_acton(
-            observations, actions
+        """calculate the loss of the actor and critic"""
+        entropy, new_logprob, new_values = self.actor_critic.logprob_ent_from_state_acton(
+            data["obs"], data["actions"]
         )
-        ratio = torch.exp(logp - logp_old)
-        # Kl approx according to http://joschu.net/blog/kl-approx.html
-        kl_apx = ((ratio - 1) - (logp - logp_old)).mean()
 
-        clip_advs = torch.clamp(ratio, 1 - self.eps_clip, 1 + self.eps_clip) * advs
-        # Torch Adam implement tation mius the gradient, to plus the gradient, we need make the loss negative
-        actor_loss = -(torch.min(ratio * advs, clip_advs)).mean()
+        logprobs = data["logp"]
+        returns = data["returns"]
+        advantages = data["adv"]
 
-        values = values.flatten()  # I used squeeze before, maybe a mistake
+        # Ratio of old and new policies
+        log_ratio = new_logprob - logprobs
+        ratio = log_ratio.exp()
 
-        critic_loss = F.mse_loss(values, rtgs)
-        # critic_loss = ((values - rtgs) ** 2).mean()
+        surr1 = ratio * advantages
+        surr2 = torch.clamp(ratio, 1 - self.eps_clip, 1 + self.eps_clip) * advantages
 
+        actor_loss = -torch.min(surr1, surr2).mean()
+        critic_loss = F.mse_loss(new_values.squeeze(), returns.squeeze())
+
+        # Approximated KL divergence
+        approx_kl = ((ratio - 1) - log_ratio).mean()
+        self.kl_div = approx_kl.item()
+
+        # Total loss calculation
         entropy_loss = entropy.mean()
+        loss = actor_loss + self.c1 * critic_loss - self.c2 * entropy_loss
 
-        return actor_loss, critic_loss, entropy_loss, kl_apx
+        self._last_losses = {
+            "actor_loss": actor_loss.item(),
+            "critic_loss": critic_loss.item(),
+            "entropy_loss": entropy_loss.item(),
+            "total_loss": loss.item(),
+            "kl_div": self.kl_div,
+        }
+
+        if self.cal_total_loss:
+            return loss
+        else:
+            return actor_loss, critic_loss
 
     def optimise(self):
-        entropy_loss_list = []
-        actor_loss_list = []
-        critic_loss_list = []
-        kl_approx_list = []
+        """update the actor and critic network"""
+        data = self.memory.get_all()
 
-        # for _ in tnrange(self.K_epochs, desc=f"epochs", position=1, leave=False):
+        # Convert numpy arrays to tensors
+        obs = torch.tensor(data['obs'], dtype=torch.float32, device=self.device)
+        act = torch.tensor(data['act'], dtype=torch.float32, device=self.device)
+        rtg = torch.tensor(data['rtg'], dtype=torch.float32, device=self.device)
+        adv = torch.tensor(data['adv'], dtype=torch.float32, device=self.device)
+        logp = torch.tensor(data['logp'], dtype=torch.float32, device=self.device)
+
+        num_samples = len(data['obs'])
+        if num_samples == 0:
+            print("Warning: PPO update called with no data.")
+            return
+
+        inds = np.arange(num_samples)
+
         for _ in range(self.K_epochs):
-            # resample the minibatch every epochs
-            data = self.memory.sample(self.minibatch_size, self.device)
+            np.random.shuffle(inds)
+            for start in range(0, num_samples, self.minibatch_size):
+                end = start + self.minibatch_size
+                minibatch_inds = inds[start:end]
 
-            for minibatch in data:
-                actor_loss, critic_loss, entropy_loss, kl_apx = self.compute_loss(
-                    minibatch
+                minibatch = dict(
+                    obs=obs[minibatch_inds],
+                    actions=act[minibatch_inds],
+                    returns=rtg[minibatch_inds],
+                    adv=adv[minibatch_inds],
+                    logp=logp[minibatch_inds]
                 )
 
-                entropy_loss_list.append(-entropy_loss.item())
-                actor_loss_list.append(actor_loss.item())
-                critic_loss_list.append(critic_loss.item())
-                kl_approx_list.append(kl_apx.item())
-
-                if self.cal_total_loss:
-                    total_loss = (
-                        actor_loss + self.c1 * critic_loss - self.c2 * entropy_loss
-                    )
-
-                ### If this update is too big, early stop and try next minibatch
-                if self.early_stop and kl_apx > self.kl_threshold:
-                    self._early_stop_count += 1
-                    ### OpenAI spinning up uses break as they use fullbatch instead of minibatch
-                    ### Stable-baseline3 uses break, which is questionable as they drop the rest
-                    ### of minibatches.
-                    continue
+                loss = self.compute_loss(minibatch)
 
                 self.actor_critic_opt.zero_grad()
-                if self.cal_total_loss:
-                    total_loss.backward()
-                    # Used by stable-baseline3, maybe more important for RNN
-                    torch.nn.utils.clip_grad_norm_(
-                        self.actor_critic.parameters(), self.max_grad_norm
-                    )
-                    self.actor_critic_opt.step()
+                loss.backward()
+                nn.utils.clip_grad_norm_(
+                    self.actor_critic.parameters(), self.max_grad_norm
+                )
+                self.actor_critic_opt.step()
 
-                else:
-                    actor_loss.backward()
-                    critic_loss.backward()
-                    # Used by stable-baseline3, maybe more important for RNN
-                    torch.nn.utils.clip_grad_norm_(
-                        self.actor_critic.parameters(), self.max_grad_norm
-                    )
-                    self.actor_critic_opt.step()
-
-        self.memory.reset()
-        # Logging, use the same metric as stable-baselines3 to compare performance
-        with torch.no_grad():
-            if self.continous_action:
-                if self.parameters_hardshare:
-                    # For shared parameters, access log_std directly from actor_critic
-                    mean_std = np.exp(self.actor_critic.log_std.mean().item())
-                else:
-                    # For separate parameters, access log_std from actor
-                    mean_std = np.exp(self.actor_critic.actor.log_std.mean().item())
-
-        log_data = {
-            "actor_loss": np.mean(actor_loss_list),
-            "critic_loss": np.mean(critic_loss_list),
-            "entropy_loss": np.mean(entropy_loss_list),
-            "KL_approx": np.mean(kl_approx_list),
-        }
-        if self.continous_action:
-            log_data["mean_std"] = mean_std
-
-        print(
-            f"WANDB LOG: Logging optimization metrics at global_step: {self.global_step}"
-        )  # DEBUG PRINT
-        wandb.log(log_data, step=self.global_step)
-
-        if self.early_stop:
-            wandb.run.summary["early_stop_count"] = self._early_stop_count
+                if self.early_stop:
+                    if self.kl_div > self.kl_threshold:
+                        self._early_stop_count += 1
+                        break
 
     def train(self, env):
-        self.actor_critic.train()
-
+        """Train the agent"""
         self._last_obs, _ = env.reset()
+        self._episode_reward = 0
 
-        for i in tnrange(self.max_training_iter // self.memory_size):
+        # Create a progress bar for training iterations
+        pbar = tnrange(self.max_training_iter, desc='Training Progress')
+
+        for i in pbar:
+            # Rollout to collect experience
             self.roll_out(env)
 
+            # Update the agent
             self.optimise()
 
-        # Log final training summary with demand analysis
-        self.sumo_logger.log_final_summary(self.global_step)
+            # Update the progress bar with useful info
+            pbar.set_postfix({
+                "Episode": self.episode_count,
+                "Last Reward": f"{self._reward_history[-1]:.2f}" if self._reward_history else "N/A",
+                "Early Stops": self._early_stop_count,
+            })
 
-        # save the model to the wandb run folder
-        # PATH = os.path.join(wandb.run.dir, "actor_critic.pt")
-        # torch.save(self.actor_critic.state_dict(), PATH)
+            # Evaluate and record a video periodically
+            if self.episode_count % 20 == 0:
+                self.evaluate_recording(env)
 
-        wandb.run.summary["total_episode"] = self.episode_count
+        env.close()
+        print("🎉 Training finished 🎉")

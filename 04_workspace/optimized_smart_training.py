@@ -1,0 +1,611 @@
+#!/usr/bin/env python3
+"""
+Optimized Smart Training System
+
+Major optimizations:
+1. Quick evaluations on key time periods (4-6 hours instead of 24)
+2. Progressive evaluation: quick → medium → full (only for best models)
+3. Smart sampling: focus on peak hours and traffic variations
+4. Reduced plotting and I/O overhead
+5. Configurable evaluation strategies
+"""
+
+import sys
+import os
+import json
+import numpy as np
+import matplotlib.pyplot as plt
+import torch
+import time
+import random
+from datetime import datetime
+from typing import Dict, List, Tuple, Optional
+import wandb
+
+# Import components
+from sumo_env import SumoEnv
+from ppo_components.ppo_agent import PPO
+
+def load_real_baseline_data(baseline_file="cached_baselines/baseline_24h_merged.json"):
+    """Load the real baseline data."""
+    print(f"📊 Loading real baseline data from {baseline_file}...")
+
+    with open(baseline_file, 'r') as f:
+        baseline_data = json.load(f)
+
+    departures = np.array(baseline_data['departures_per_slot'])
+
+    print(f"   ✅ Real baseline: {baseline_data['total_departures']:,} vehicles")
+    print(f"   ⏰ Peak hour: {baseline_data['peak_hour']}")
+    print(f"   📊 Variance: {baseline_data['demand_variance']:,.1f}")
+
+    return baseline_data, departures
+
+def create_training_environment(time_period: str, duration_hours: float = 1.5) -> SumoEnv:
+    """Create environment for specific training periods."""
+
+    periods = {
+        "morning_peak": (7 * 3600, 9 * 3600),      # 7:00-9:00 AM
+        "afternoon_peak": (17 * 3600, 19 * 3600),  # 5:00-7:00 PM
+        "mid_afternoon": (14 * 3600, 16 * 3600),   # 2:00-4:00 PM
+        "random_peak": None
+    }
+
+    if time_period == "random_peak":
+        time_period = random.choice(["morning_peak", "afternoon_peak", "mid_afternoon"])
+
+    start_time, end_time = periods[time_period]
+    sim_duration = int(duration_hours * 3600)
+
+    print(f"   🕐 Training period: {time_period}")
+    print(f"   ⏱️ Duration: {duration_hours:.1f} hours ({sim_duration} seconds)")
+    print(f"   🕐 Time range: {start_time//3600:02d}:{(start_time%3600)//60:02d} - {end_time//3600:02d}:{(end_time%3600)//60:02d}")
+
+    env = SumoEnv(
+        sumo_cfg_file="ITS/workspace/M50_simulation.sumo.cfg",
+        toll_edge_ids=["106130759", "360361373", "48290550", "4414080#0", "4402297"],
+        sim_max_steps=sim_duration,
+        time_slot_duration=900,
+        sumo_gui=False
+    )
+
+    return env
+
+def create_quick_evaluation_environment(episode_num: int = 0, eval_type: str = "peak_hours") -> SumoEnv:
+    """Create environment for QUICK evaluation (4-6 hours instead of 24)."""
+
+    eval_seed = 42 + episode_num * 7
+
+    if eval_type == "peak_hours":
+        # Focus on both morning and evening peaks (6 hours total)
+        start_time = 6 * 3600   # 6:00 AM
+        duration = 6 * 3600     # 6 hours (6:00-12:00)
+        print(f"   ⚡ Quick eval: Peak hours (6:00-12:00, 6h)")
+    elif eval_type == "daily_sample":
+        # Sample key periods: morning + afternoon + evening (8 hours)
+        start_time = 7 * 3600   # 7:00 AM
+        duration = 12 * 3600    # 12 hours (7:00-19:00)
+        print(f"   ⚡ Quick eval: Daily sample (7:00-19:00, 12h)")
+    else:  # "short_day"
+        # Half day (12 hours)
+        start_time = 6 * 3600   # 6:00 AM
+        duration = 12 * 3600    # 12 hours
+        print(f"   ⚡ Quick eval: Half day (6:00-18:00, 12h)")
+
+    print(f"   🎲 Evaluation seed: {eval_seed}")
+
+    env = SumoEnv(
+        sumo_cfg_file="ITS/workspace/M50_simulation.sumo.cfg",
+        toll_edge_ids=["106130759", "360361373", "48290550", "4414080#0", "4402297"],
+        sim_max_steps=duration,
+        time_slot_duration=900,
+        sumo_gui=False,
+        seed=eval_seed
+    )
+
+    return env
+
+def create_full_evaluation_environment(episode_num: int = 0) -> SumoEnv:
+    """Create environment for FULL 24-hour evaluation (use sparingly!)."""
+    print(f"   🌅 FULL 24-hour evaluation")
+    eval_seed = 42 + episode_num * 7
+    print(f"   🎲 Evaluation seed: {eval_seed}")
+
+    env = SumoEnv(
+        sumo_cfg_file="ITS/workspace/M50_simulation.sumo.cfg",
+        toll_edge_ids=["106130759", "360361373", "48290550", "4414080#0", "4402297"],
+        sim_max_steps=86400,  # 24 hours
+        time_slot_duration=900,
+        sumo_gui=False,
+        seed=eval_seed
+    )
+
+    return env
+
+def run_training_episode(agent: PPO, env: SumoEnv) -> Tuple[float, Dict]:
+    """Run a single training episode."""
+
+    obs, _ = env.reset()
+    total_reward = 0.0
+    step_count = 0
+    done = False
+
+    while not done:
+        with torch.no_grad():
+            obs_tensor = torch.FloatTensor(obs).unsqueeze(0)
+            action_tensor, action_logprob, value = agent.actor_critic.act(obs_tensor)
+            action = action_tensor.cpu().numpy().flatten()
+
+        next_obs, reward, terminated, truncated, info = env.step(action)
+        done = terminated or truncated
+
+        agent.memory.push(obs, action, reward, value.item(), action_logprob.item())
+
+        total_reward += reward
+        step_count += 1
+        obs = next_obs
+
+    # Calculate final value for GAE
+    with torch.no_grad():
+        obs_tensor = torch.FloatTensor(obs).unsqueeze(0)
+        last_value = agent.actor_critic.get_value(obs_tensor).item() if not done else 0.0
+
+    agent.memory.GAE_cal(last_value)
+
+    # Update agent if we have enough experiences
+    if agent.memory.idx >= agent.minibatch_size:
+        agent.optimise()
+        agent.memory.clear_memory()
+
+    episode_info = env.get_episode_info()
+    episode_info.update({
+        'total_reward': total_reward,
+        'step_count': step_count,
+        'avg_reward_per_step': total_reward / max(1, step_count)
+    })
+
+    return total_reward, episode_info
+
+def run_quick_evaluation(agent: PPO, baseline_data: Dict, episode_num: int, eval_type: str = "peak_hours") -> Dict:
+    """Run QUICK evaluation (4-12 hours instead of 24)."""
+
+    print(f"⚡ Running quick evaluation (Episode {episode_num})...")
+
+    eval_env = create_quick_evaluation_environment(episode_num, eval_type)
+    start_time = time.time()
+
+    # Run evaluation episode
+    obs, _ = eval_env.reset()
+    total_reward = 0.0
+    done = False
+
+    agent.actor_critic.eval()
+
+    while not done:
+        with torch.no_grad():
+            obs_tensor = torch.FloatTensor(obs).unsqueeze(0)
+            action_tensor, _, _ = agent.actor_critic.act(obs_tensor)
+            action = action_tensor.cpu().numpy().flatten()
+
+        next_obs, reward, terminated, truncated, info = eval_env.step(action)
+        done = terminated or truncated
+
+        total_reward += reward
+        obs = next_obs
+
+    agent.actor_critic.train()
+
+    eval_time = time.time() - start_time
+
+    # Extract results
+    episode_info = eval_env.get_episode_info()
+
+    # Get departure data
+    total_departures = 0
+    if hasattr(eval_env, 'departed_vehicles_log') and eval_env.departed_vehicles_log:
+        for time_sec, departures, slot_idx in eval_env.departed_vehicles_log:
+            total_departures += departures
+
+    eval_env.close()
+
+    print(f"   ✅ Quick evaluation complete ({eval_time:.1f}s)")
+    print(f"   📊 Agent vehicles: {total_departures:,}")
+
+    # Simple improvement estimate (not as accurate as full eval, but much faster)
+    baseline_total = baseline_data['total_departures']
+    departure_ratio = total_departures / baseline_total if baseline_total > 0 else 1.0
+
+    # Rough variance improvement estimate based on reward
+    estimated_improvement = (total_reward / 100) * 5  # Heuristic scaling
+
+    return {
+        'total_departures': total_departures,
+        'evaluation_time': eval_time,
+        'total_reward': total_reward,
+        'departure_ratio': departure_ratio,
+        'estimated_improvement': estimated_improvement,
+        'eval_type': eval_type
+    }
+
+def run_full_evaluation(agent: PPO, baseline_data: Dict, baseline_departures: np.ndarray, episode_num: int) -> Dict:
+    """Run FULL 24-hour evaluation (use only for best models)."""
+
+    print(f"🌅 Running FULL 24-hour evaluation (Episode {episode_num})...")
+
+    eval_env = create_full_evaluation_environment(episode_num)
+    start_time = time.time()
+
+    # Run evaluation episode
+    obs, _ = eval_env.reset()
+    total_reward = 0.0
+    done = False
+
+    agent.actor_critic.eval()
+
+    while not done:
+        with torch.no_grad():
+            obs_tensor = torch.FloatTensor(obs).unsqueeze(0)
+            action_tensor, _, _ = agent.actor_critic.act(obs_tensor)
+            action = action_tensor.cpu().numpy().flatten()
+
+        next_obs, reward, terminated, truncated, info = eval_env.step(action)
+        done = terminated or truncated
+
+        total_reward += reward
+        obs = next_obs
+
+    agent.actor_critic.train()
+
+    eval_time = time.time() - start_time
+
+    # Extract results
+    episode_info = eval_env.get_episode_info()
+    agent_departures = np.zeros(96)  # 24 hours in 15-min slots
+
+    # Extract departure data
+    if hasattr(eval_env, 'departed_vehicles_log') and eval_env.departed_vehicles_log:
+        for time_sec, departures, slot_idx in eval_env.departed_vehicles_log:
+            if 0 <= slot_idx < 96:
+                agent_departures[slot_idx] += departures
+
+    # Calculate improvements
+    improvements = calculate_improvements(baseline_departures, agent_departures)
+
+    # Create comparison plot (simplified)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    plot_file = f"full_eval_episode_{episode_num}_{timestamp}.png"
+    create_simple_plot(baseline_data, agent_departures, improvements, plot_file, episode_num)
+
+    eval_env.close()
+
+    print(f"   ✅ Full evaluation complete ({eval_time:.1f}s)")
+    print(f"   📊 Agent vehicles: {np.sum(agent_departures):,.0f}")
+    print(f"   📈 Variance improvement: {improvements['variance_improvement_pct']:.1f}%")
+    print(f"   📉 Peak reduction: {improvements['peak_reduction_pct']:.1f}%")
+
+    return {
+        'agent_departures': agent_departures.tolist(),
+        'total_departures': int(np.sum(agent_departures)),
+        'evaluation_time': eval_time,
+        'total_reward': total_reward,
+        'plot_file': plot_file,
+        **improvements
+    }
+
+def calculate_improvements(baseline_departures: np.ndarray, agent_departures: np.ndarray) -> Dict:
+    """Calculate improvement metrics."""
+
+    baseline_variance = np.var(baseline_departures)
+    agent_variance = np.var(agent_departures)
+    variance_improvement = ((baseline_variance - agent_variance) / baseline_variance) * 100
+
+    baseline_peak = np.max(baseline_departures)
+    agent_peak = np.max(agent_departures)
+    peak_reduction = ((baseline_peak - agent_peak) / baseline_peak) * 100
+
+    baseline_std = np.std(baseline_departures)
+    agent_std = np.std(agent_departures)
+    std_improvement = ((baseline_std - agent_std) / baseline_std) * 100
+
+    baseline_cv = baseline_std / np.mean(baseline_departures) if np.mean(baseline_departures) > 0 else 0
+    agent_cv = agent_std / np.mean(agent_departures) if np.mean(agent_departures) > 0 else 0
+    cv_improvement = ((baseline_cv - agent_cv) / baseline_cv) * 100 if baseline_cv > 0 else 0
+
+    return {
+        'variance_improvement_pct': variance_improvement,
+        'peak_reduction_pct': peak_reduction,
+        'std_improvement_pct': std_improvement,
+        'cv_improvement_pct': cv_improvement,
+        'baseline_variance': baseline_variance,
+        'agent_variance': agent_variance,
+        'baseline_peak': baseline_peak,
+        'agent_peak': agent_peak
+    }
+
+def create_simple_plot(baseline_data: Dict, agent_departures: np.ndarray,
+                      improvements: Dict, output_file: str, episode_num: int):
+    """Create simplified comparison plot."""
+
+    baseline_departures = np.array(baseline_data['departures_per_slot'])
+    time_hours = np.arange(len(baseline_departures)) * 0.25
+
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5))
+    fig.suptitle(f'Episode {episode_num}: Quick Comparison', fontsize=12)
+
+    # Plot 1: Traffic comparison
+    ax1 = axes[0]
+    ax1.plot(time_hours, baseline_departures, 'r-', linewidth=2, label='Baseline', alpha=0.8)
+    ax1.plot(time_hours, agent_departures, 'b-', linewidth=2, label='Agent', alpha=0.8)
+    ax1.set_title('Traffic Comparison')
+    ax1.set_xlabel('Time (Hours)')
+    ax1.set_ylabel('Vehicles per slot')
+    ax1.legend()
+    ax1.grid(True, alpha=0.3)
+
+    # Plot 2: Improvement metrics
+    ax2 = axes[1]
+    metrics = ['Variance', 'Peak', 'Std Dev']
+    values = [improvements['variance_improvement_pct'],
+              improvements['peak_reduction_pct'],
+              improvements['std_improvement_pct']]
+    colors = ['green' if v > 0 else 'red' for v in values]
+    ax2.bar(metrics, values, color=colors, alpha=0.7)
+    ax2.set_title('Improvements (%)')
+    ax2.grid(True, alpha=0.3, axis='y')
+
+    plt.tight_layout()
+    plt.savefig(output_file, dpi=100, bbox_inches='tight')  # Lower DPI for speed
+    plt.close()
+
+def optimized_training_system(
+    num_episodes: int = 100,
+    quick_eval_frequency: int = 5,     # Quick eval every 5 episodes
+    full_eval_frequency: int = 25,     # Full eval every 25 episodes
+    training_duration_hours: float = 1.5,
+    training_periods: List[str] = ["morning_peak", "afternoon_peak", "mid_afternoon"],
+    quick_eval_type: str = "peak_hours"  # "peak_hours", "daily_sample", "short_day"
+):
+    """Optimized training system with progressive evaluation."""
+
+    # Load baseline data
+    baseline_data, baseline_departures = load_real_baseline_data()
+
+    # Initialize WandB
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    wandb.init(
+        project="optimized-rl-traffic-training",
+        name=f"optimized_training_{timestamp}",
+        config={
+            "num_episodes": num_episodes,
+            "quick_eval_frequency": quick_eval_frequency,
+            "full_eval_frequency": full_eval_frequency,
+            "training_duration_hours": training_duration_hours,
+            "training_periods": training_periods,
+            "quick_eval_type": quick_eval_type
+        }
+    )
+
+    # Create initial training environment to get observation/action spaces
+    temp_env = create_training_environment("morning_peak", training_duration_hours)
+
+    # Create PPO agent
+    print(f"🤖 Creating PPO agent...")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"🔧 Device: {device}")
+
+    agent = PPO(
+        gamma=0.99,
+        lamb=0.95,
+        eps_clip=0.2,
+        K_epochs=5,
+        observation_space=temp_env.observation_space,
+        action_space=temp_env.action_space,
+        num_cells=256,
+        layer_num=4,
+        actor_lr=3e-4,
+        critic_lr=1e-3,
+        memory_size=128,
+        minibatch_size=32,
+        max_training_iter=200,
+        cal_total_loss=True,
+        c1=1.0,
+        c2=0.01,
+        early_stop=False,
+        kl_threshold=0.15,
+        parameters_hardshare=True,
+        max_grad_norm=0.5,
+        device=device,
+        use_wandb=False
+    )
+
+    temp_env.close()
+
+    # Track best models
+    best_quick_score = float('-inf')
+    best_full_score = float('-inf')
+    best_quick_episode = 0
+    best_full_episode = 0
+
+    print(f"🧠 OPTIMIZED SMART TRAINING")
+    print(f"============================================================")
+    print(f"📊 Episodes: {num_episodes}")
+    print(f"⚡ Quick evaluation every {quick_eval_frequency} episodes ({quick_eval_type})")
+    print(f"🌅 Full evaluation every {full_eval_frequency} episodes")
+    print(f"⏱ Training duration: {training_duration_hours} hours per episode")
+    print(f"🎯 Training periods: {', '.join(training_periods)}")
+
+    # Training loop
+    for episode in range(1, num_episodes + 1):
+        episode_start_time = time.time()
+
+        # Select training period
+        period = random.choice(training_periods)
+
+        # Create training environment
+        env = create_training_environment(period, training_duration_hours)
+
+        print(f"\n📈 Episode {episode}/{num_episodes}")
+
+        # Run training episode
+        start_time = time.time()
+        total_reward, episode_info = run_training_episode(agent, env)
+        episode_time = time.time() - start_time
+
+        env.close()
+
+        print(f"   🎯 Period: {period}")
+        print(f"   🎖 Reward: {total_reward:.2f}")
+        print(f"   🚗 Departures: {episode_info.get('total_departures', 'N/A'):,}")
+        print(f"   ⏱ Time: {episode_time:.1f}s")
+
+        # Log training metrics
+        wandb.log({
+            "episode": episode,
+            "training_reward": total_reward,
+            "training_departures": episode_info.get('total_departures', 0),
+            "training_time": episode_time,
+            "period": period
+        })
+
+        # Quick evaluation
+        if episode % quick_eval_frequency == 0:
+            eval_results = run_quick_evaluation(agent, baseline_data, episode, quick_eval_type)
+
+            # Track if this is the best quick evaluation
+            current_score = eval_results['total_reward'] + eval_results.get('estimated_improvement', 0)
+            if current_score > best_quick_score:
+                best_quick_score = current_score
+                best_quick_episode = episode
+
+                # Save best quick model
+                quick_model_path = f"best_quick_model_episode_{episode}_{timestamp}.pt"
+                torch.save(agent.actor_critic.state_dict(), quick_model_path)
+                print(f"   🏆 NEW BEST QUICK MODEL! Score: {current_score:.2f}")
+                print(f"   💾 Saved: {quick_model_path}")
+
+            # Log quick evaluation metrics
+            wandb.log({
+                "quick_eval_episode": episode,
+                "quick_eval_reward": eval_results['total_reward'],
+                "quick_eval_departures": eval_results['total_departures'],
+                "quick_eval_time": eval_results['evaluation_time'],
+                "quick_eval_score": current_score,
+                "best_quick_score": best_quick_score
+            })
+
+        # Full evaluation (less frequent)
+        if episode % full_eval_frequency == 0:
+            eval_results = run_full_evaluation(agent, baseline_data, baseline_departures, episode)
+
+            # Calculate overall improvement score
+            overall_improvement = (eval_results['variance_improvement_pct'] +
+                                 eval_results['peak_reduction_pct']) / 2
+
+            if overall_improvement > best_full_score:
+                best_full_score = overall_improvement
+                best_full_episode = episode
+
+                # Save best full model
+                full_model_path = f"best_full_model_episode_{episode}_{timestamp}.pt"
+                torch.save(agent.actor_critic.state_dict(), full_model_path)
+                print(f"   🏆 NEW BEST FULL MODEL! Overall improvement: {overall_improvement:.2f}%")
+                print(f"   💾 Saved: {full_model_path}")
+
+            # Log full evaluation metrics
+            wandb.log({
+                "full_eval_episode": episode,
+                "full_eval_reward": eval_results['total_reward'],
+                "full_eval_departures": eval_results['total_departures'],
+                "full_eval_time": eval_results['evaluation_time'],
+                "variance_improvement": eval_results['variance_improvement_pct'],
+                "peak_reduction": eval_results['peak_reduction_pct'],
+                "overall_improvement": overall_improvement,
+                "best_full_score": best_full_score
+            })
+
+        # Log episode summary
+        episode_total_time = time.time() - episode_start_time
+        wandb.log({
+            "episode_total_time": episode_total_time,
+        })
+
+    print(f"\n🎉 Training completed!")
+    print(f"🏅 Best quick model: Episode {best_quick_episode} (Score: {best_quick_score:.2f})")
+    print(f"🏅 Best full model: Episode {best_full_episode} (Improvement: {best_full_score:.2f}%)")
+
+    wandb.finish()
+
+def main():
+    """Main function with configuration options."""
+
+    print("🧠 OPTIMIZED SMART TRAINING")
+    print("Choose training configuration:")
+    print("1. Lightning Test (20 episodes, quick eval every 3, full eval every 15)")
+    print("2. Quick Training (50 episodes, quick eval every 5, full eval every 20)")
+    print("3. Standard Training (100 episodes, quick eval every 5, full eval every 25)")
+    print("4. Extended Training (200 episodes, quick eval every 10, full eval every 50)")
+    print("5. Custom")
+
+    choice = input("\nEnter choice (1-5): ").strip()
+
+    if choice == "1":
+        print("⚡ Lightning Test Configuration")
+        optimized_training_system(
+            num_episodes=20,
+            quick_eval_frequency=3,
+            full_eval_frequency=15,
+            training_duration_hours=1.5,
+            quick_eval_type="peak_hours"
+        )
+    elif choice == "2":
+        print("🚀 Quick Training Configuration")
+        optimized_training_system(
+            num_episodes=50,
+            quick_eval_frequency=5,
+            full_eval_frequency=20,
+            training_duration_hours=1.5,
+            quick_eval_type="peak_hours"
+        )
+    elif choice == "3":
+        print("📊 Standard Training Configuration")
+        optimized_training_system(
+            num_episodes=100,
+            quick_eval_frequency=5,
+            full_eval_frequency=25,
+            training_duration_hours=1.5,
+            quick_eval_type="daily_sample"
+        )
+    elif choice == "4":
+        print("🏃 Extended Training Configuration")
+        optimized_training_system(
+            num_episodes=200,
+            quick_eval_frequency=10,
+            full_eval_frequency=50,
+            training_duration_hours=1.5,
+            quick_eval_type="short_day"
+        )
+    elif choice == "5":
+        print("🔧 Custom Configuration")
+        num_episodes = int(input("Number of episodes: "))
+        quick_freq = int(input("Quick eval frequency: "))
+        full_freq = int(input("Full eval frequency: "))
+
+        print("Quick eval types: peak_hours (6h), daily_sample (12h), short_day (12h)")
+        eval_type = input("Quick eval type: ").strip() or "peak_hours"
+
+        optimized_training_system(
+            num_episodes=num_episodes,
+            quick_eval_frequency=quick_freq,
+            full_eval_frequency=full_freq,
+            quick_eval_type=eval_type
+        )
+    else:
+        print("Invalid choice, using Lightning Test")
+        optimized_training_system(
+            num_episodes=20,
+            quick_eval_frequency=3,
+            full_eval_frequency=15
+        )
+
+if __name__ == "__main__":
+    main()

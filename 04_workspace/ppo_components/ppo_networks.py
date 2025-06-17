@@ -173,10 +173,10 @@ class Actor_Critic_net(nn.Module):
         if self.parameters_hardshare:
             # For shared parameters, use forward method and extract value
             _, value = self.forward(x)
-            return value.item()
+            return value
         else:
             # For separate parameters, use critic directly
-            return self.critic(x).item()
+            return self.critic(x)
 
     def act(self, x):
         if self.continous_action:

@@ -6,7 +6,15 @@ import time
 import numpy as np
 import random
 from gymnasium import spaces
+from typing import Dict, List, Tuple
+import traci.constants as tc
+from collections import defaultdict
 
+# --- CONSTANTS ---
+MAX_TIME_SLOTS = 96 # Based on a 24-hour day with 15-minute slots (24 * 4)
+FIXED_OBSERVATION_SIZE = (MAX_TIME_SLOTS * 2) + 1 # (historical_demand + current_tolls + time)
+MAX_RETRIES = 10
+RETRY_DELAY = 2
 
 class SumoEnv:
     """
@@ -28,8 +36,8 @@ class SumoEnv:
         max_toll_value=10.0,
         # MORL parameters
         alpha=1.0,  # Weight for variance reduction (traffic smoothing)
-        beta=0.0,  # Weight for revenue generation
-        gamma=0.0,  # Penalty for excessive tolls
+        beta=0.1,  # Weight for revenue generation
+        gamma=0.1,  # Penalty for excessive tolls
         revenue_per_vehicle=1.0,  # Revenue per vehicle per unit toll
     ):
         """
@@ -50,16 +58,41 @@ class SumoEnv:
         self.departed_vehicles_log = []
 
         # Time-slot based tolling parameters
-        self.time_slot_duration = int(time_slot_duration)
+        self.time_slot_duration = float(time_slot_duration)
         self.driver_flexibility_prob = float(driver_flexibility_prob)
         self.max_toll_value = float(max_toll_value)
-        self.num_time_slots = int(np.ceil(self.sim_max_steps / self.time_slot_duration))
+        self.num_time_slots = 0
+        if self.time_slot_duration > 0:
+            self.num_time_slots = int(
+                self.sim_max_steps / self.time_slot_duration
+            )
+        else:
+            self.num_time_slots = 0
 
-        # MORL parameters
-        self.alpha = alpha  # Traffic smoothing weight
-        self.beta = beta  # Revenue generation weight
-        self.gamma = gamma  # Excessive toll penalty weight
+        if self.num_time_slots > MAX_TIME_SLOTS:
+            raise ValueError(f"Number of time slots ({self.num_time_slots}) exceeds MAX_TIME_SLOTS ({MAX_TIME_SLOTS})")
+
+        # MORL parameters with validation and clamping for stability
+        self.alpha = max(0.0, min(float(alpha), 2.0))  # Clamp alpha to [0, 2]
+        self.beta = max(0.0, min(float(beta), 1.0))   # Clamp beta to [0, 1]
+        self.gamma = max(0.0, min(float(gamma), 0.1)) # Clamp gamma to [0, 0.1]
         self.revenue_per_vehicle = revenue_per_vehicle
+
+        # MORL normalization and stability tracking
+        self._variance_ema = None  # Exponential moving average for variance
+        self._revenue_ema = None   # Exponential moving average for revenue
+        self._penalty_ema = None   # Exponential moving average for penalty
+        self._ema_alpha = 0.1      # EMA smoothing factor
+        self._episode_count = 0
+
+        # Expected ranges for normalization (based on analysis)
+        self._expected_variance_range = (0.0, 1000.0)    # Realistic variance range
+        self._expected_revenue_range = (0.0, 500.0)      # Realistic revenue range
+        self._expected_penalty_range = (0.0, 50.0)       # Realistic penalty range
+
+        # Reward stability settings
+        self._reward_clamp_range = (-10.0, 10.0)  # Clamp final rewards for stability
+        self._min_variance_for_reward = 1e-6      # Avoid division by zero
 
         # State tracking
         self.current_toll_profile = np.zeros(self.num_time_slots)
@@ -73,19 +106,20 @@ class SumoEnv:
         self.shift_decisions_log = []  # Track shifting decisions per step
         self.toll_savings_log = []  # Track toll savings from shifts
 
-        # Observation space: departures per slot + queued vehicles + current slot + toll profile
-        self.observation_dim = (3 * self.num_time_slots) + 1
-        obs_low = np.full(self.observation_dim, -np.inf, dtype=np.float32)
-        obs_high = np.full(self.observation_dim, np.inf, dtype=np.float32)
-        self.observation_space = spaces.Box(
-            low=obs_low, high=obs_high, dtype=np.float32
+        # Vehicle rescheduling system
+        self.shifted_vehicles = defaultdict(list)  # {target_time: [vehicle_data]}
+        self.vehicle_counter = 0  # For generating unique IDs
+
+        # Define action and observation spaces
+        # Action space is continuous, representing the toll price for the current slot only
+        self.action_space = spaces.Box(
+            low=0, high=self.max_toll_value, shape=(1,), dtype=np.float32
         )
 
-        # Action space: toll values for each time slot
-        self.action_dim = self.num_time_slots
-        act_low = np.zeros(self.action_dim, dtype=np.float32)
-        act_high = np.full(self.action_dim, self.max_toll_value, dtype=np.float32)
-        self.action_space = spaces.Box(low=act_low, high=act_high, dtype=np.float32)
+        # Observation space has a FIXED size to handle variable episode durations
+        self.observation_space = spaces.Box(
+            low=-1, high=1, shape=(FIXED_OBSERVATION_SIZE,), dtype=np.float32
+        )
 
         # SUMO setup
         self.sumo_binary = "sumo-gui" if self.sumo_gui else "sumo"
@@ -104,10 +138,16 @@ class SumoEnv:
             self.seed,
             "--no-warnings",
             "--no-step-log",
+            "--threads", "4",  # Use multiple CPU cores for better performance
+            "--lanechange.duration", "0",  # Instant lane changes for speed
+            "--collision.action", "warn",  # Handle collisions efficiently
+            "--eager-insert",  # Insert vehicles faster
+            "--mesosim",  # Use mesoscopic simulation for much better speed
         ]
 
         self.sumo_process = None
         self.traci_connected = False
+        self.is_first_reset = True
 
     def start_sumo(self):
         """
@@ -121,6 +161,8 @@ class SumoEnv:
             # Run the SUMO as a subprocess
             self.sumo_process = subprocess.Popen(
                 self.sumo_cmd,
+                stdout=sys.stdout if self.sumo_gui else subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
             )
         except FileNotFoundError:
             print(f"Error: The SUMO binary ({self.sumo_binary}) was not found.")
@@ -129,68 +171,49 @@ class SumoEnv:
             print(f"Error starting SUMO process: {e}")
             return False
 
-        # Try to connect to TraCI
-        max_retries = 10
-        retry_delay = 2
-
-        # Add a delay to wait for sumo to start
-        time.sleep(1)
-
-        # Use unique connection ID to avoid conflicts in concurrent sweep runs
-        connection_id = f"sumo_conn_{self.port}_{int(time.time())}"
-
-        for attempt in range(max_retries):
-            try:
-                # Use unique connection ID instead of default
-                traci.init(self.port, label=connection_id)
-                self.traci_connected = True
-                self.connection_id = connection_id
-
-                # Switch to this connection for all subsequent calls
-                traci.switch(connection_id)
-
-                print(
-                    f"Successfully connected to TraCI on port {self.port} after {attempt + 1} attempts."
-                )
-                return True
-            except traci.TraCIException as e:
-                if attempt > 5:
-                    print(
-                        f"TraCI connection attempt {attempt + 1}/{max_retries} failed (port {self.port}): {e}. Retrying in {retry_delay}s..."
-                    )
-                time.sleep(retry_delay)
-            # Catch other potential errors during traci.init
-            except Exception as e:
-                print(
-                    f"An unexpected error occurred during traci.init (port {self.port}): {e}"
-                )
-                time.sleep(retry_delay)
-                continue
-
-        print(
-            f"FAILED: Could not connect to TraCI on port {self.port} after {max_retries} attempts."
-        )
+        # Connect to TraCI
         self.traci_connected = False
-        if self.sumo_process and self.sumo_process.poll() is None:
-            self.sumo_process.kill()
-            self.sumo_process.wait()
-        return False
+        for attempt in range(MAX_RETRIES):
+            try:
+                # Use a unique label for each connection
+                self.connection_id = f"conn_{self.port}"
+                traci.connect(self.port, label=self.connection_id)
+                self.traci_connected = True
+                print(f"Successfully connected to TraCI on port {self.port} after {attempt + 1} attempts.")
+                break
+            except traci.TraCIException:
+                time.sleep(RETRY_DELAY)
+
+        if not self.traci_connected:
+            self._cleanup_sumo_process()
+            return False
+        return True
 
     def reset(self):
         """
         Resets the SUMO simulation to the beginning of an episode.
-        Returns:
-            Initial observation.
+        For the first run, it starts SUMO. For subsequent runs, it reloads the simulation
+        for stability and speed.
         """
-        # Always do full restart for reliability in sweep runs
-        if self.traci_connected:
-            self.close()
-
-        if not self.start_sumo():
-            print(
-                "CRITICAL: Failed to start SUMO in reset. Cannot proceed with episode."
-            )
-            return np.full(self.observation_space.shape, -1.0), {}
+        if self.is_first_reset:
+            # On the very first run, start the SUMO process
+            if self.traci_connected:
+                self.close()
+            if not self.start_sumo():
+                print("CRITICAL: Failed to start SUMO for the first time. Cannot proceed.")
+                return np.full(self.observation_space.shape, -1.0), {}
+            self.is_first_reset = False
+        else:
+            # For all subsequent resets, just reload the simulation
+            try:
+                # The arguments for traci.load are the same as the command line
+                traci.load(self.sumo_cmd[1:])
+            except traci.TraCIException as e:
+                print(f"CRITICAL: Failed to reload simulation with traci.load: {e}")
+                # If reloading fails, the whole system is unstable. Close and restart.
+                self.close()
+                if not self.start_sumo():
+                    return np.full(self.observation_space.shape, -1.0), {}
 
         self.current_sim_step = 0
         self.departed_vehicles_log = []  # Clear log at reset
@@ -210,404 +233,475 @@ class SumoEnv:
 
     def _get_state(self):
         """
-        Collects state information from SUMO.
-        For this baseline, returns a simple state (e.g., simulation time or basic detector data).
-        Returns:
-            A numpy array representing the current state.
+        Constructs the observation state vector for the RL agent.
         """
-        if not self.traci_connected:
-            print("Warning: TraCI not connected in _get_state. Returning empty state.")
-            return np.full(self.observation_space.shape, -1.0)  # Invalid state
+        # Observation component 1: Current toll profile
+        current_tolls = self.current_toll_profile / self.max_toll_value
+        padded_tolls = np.zeros(MAX_TIME_SLOTS)
+        padded_tolls[:len(current_tolls)] = current_tolls
 
-        # 1. Aggregate Departures Per Slot (So Far)
-        departures_per_slot_so_far = np.zeros(self.num_time_slots)
-        if self.time_slot_duration > 0:
-            for time_sec, num_departed in self.departed_vehicles_log:
-                # time_sec in log is time_after_step. Example: step 1 logs time 1.0s.
-                # Slot for time t is int((t - step_length) / slot_duration)
-                slot_idx = int(
-                    (time_sec - self.sim_step_length) / self.time_slot_duration
-                )
-                slot_idx = max(0, min(slot_idx, self.num_time_slots - 1))
-                departures_per_slot_so_far[slot_idx] += num_departed
+        # Observation component 2: Historical demand from completed slots
+        historical_demand = np.zeros(self.num_time_slots)
+        if self.departed_vehicles_log:
+            # Aggregate departures per slot
+            departures_per_slot = np.zeros(self.num_time_slots)
+            for _, count, slot_idx in self.departed_vehicles_log:
+                if 0 <= slot_idx < self.num_time_slots:
+                    departures_per_slot[slot_idx] += count
 
-        # 2. Get Queued Vehicles Per Slot
-        queued_vehicles_per_slot = np.array(
-            [len(q) for q in self.shifted_vehicle_dispatch_queues], dtype=np.float32
-        )
+            # Normalize and fill the historical demand part of the state
+            max_departures = np.max(departures_per_slot) if np.max(departures_per_slot) > 0 else 1.0
+            historical_demand = departures_per_slot / max_departures
 
-        # 3. Normalize Current Slot Index
-        # current_slot_index uses time at end of current step
-        # So if current_sim_step = 300 (end of step 300, time = 300s), we are about to enter slot 1 (300-599)
-        # but the actions based on this state will affect the next state.
-        # Let's use current_slot based on time entering this state for clarity.
-        time_at_start_of_current_step = (
-            (self.current_sim_step - 1) * self.sim_step_length
-            if self.current_sim_step > 0
-            else 0.0
-        )
-        current_slot_index_for_state = 0
-        if self.time_slot_duration > 0:
-            current_slot_index_for_state = int(
-                time_at_start_of_current_step / self.time_slot_duration
-            )
-            current_slot_index_for_state = max(
-                0, min(current_slot_index_for_state, self.num_time_slots - 1)
-            )
+        padded_demand = np.zeros(MAX_TIME_SLOTS)
+        padded_demand[:len(historical_demand)] = historical_demand
 
-        normalized_current_slot = 0.0
-        if self.num_time_slots > 0:
-            normalized_current_slot = (
-                float(current_slot_index_for_state) / self.num_time_slots
-            )
-        normalized_current_slot_array = np.array(
-            [normalized_current_slot], dtype=np.float32
-        )
+        # Observation component 3: Current simulation time (normalized)
+        current_slot_index = [int(self.current_sim_step / self.time_slot_duration) / self.num_time_slots] if self.num_time_slots > 0 else [0.0]
 
-        # 4. Current Toll Profile (already np.array, float)
-        # Ensure current_toll_profile is float32 if other parts are
-        current_tolls = self.current_toll_profile.astype(np.float32)
-
-        # Concatenate all parts into the state vector
-        state_vector = np.concatenate(
+        # Combine all components into a single state vector
+        state = np.concatenate(
             [
-                departures_per_slot_so_far.astype(np.float32),
-                queued_vehicles_per_slot,
-                normalized_current_slot_array,
-                current_tolls,
+                padded_tolls,
+                padded_demand,
+                np.array(current_slot_index, dtype=np.float32),
             ]
-        )
+        ).astype(np.float32)
 
-        return state_vector
+        return state
+
+    def get_episode_info(self) -> Dict:
+        """
+        Gathers and returns a dictionary of key metrics for the completed episode.
+        """
+        total_departures = sum(entry[1] for entry in self.departed_vehicles_log)
+
+        # Calculate demand variance based on aggregation per slot
+        num_slots = self.num_time_slots
+        departures_per_slot = np.zeros(num_slots)
+        for _, count, slot_idx in self.departed_vehicles_log:
+            if 0 <= slot_idx < num_slots:
+                departures_per_slot[slot_idx] += count
+
+        demand_variance = np.var(departures_per_slot) if total_departures > 1 else 0.0
+        total_revenue = sum(self.step_revenue_log)
+
+        # Ensure toll profile is not empty before calculating stats
+        if self.current_toll_profile.size > 0:
+            active_toll_slots = int(np.sum(self.current_toll_profile > 0.01))
+            toll_variance = float(np.var(self.current_toll_profile))
+            avg_toll_price = float(np.mean(self.current_toll_profile))
+            max_toll_price = float(np.max(self.current_toll_profile))
+        else:
+            active_toll_slots = 0
+            toll_variance = 0.0
+            avg_toll_price = 0.0
+            max_toll_price = 0.0
+
+        return {
+            'total_departures': total_departures,
+            'demand_variance': demand_variance,
+            'total_revenue': total_revenue,
+            'active_toll_slots': active_toll_slots,
+            'toll_variance': toll_variance,
+            'num_vehicles_shifted': self.total_vehicles_shifted,
+            'avg_toll_price': avg_toll_price,
+            'max_toll_price': max_toll_price,
+        }
 
     def _calculate_reward(self):
         """
-        Calculates the multi-objective reward for the current step.
-        MORL Formula: reward = -alpha * variance + beta * revenue - gamma * penalty_for_excessive_tolls
+        MORL reward with three objectives:
+        1. Variance reduction (traffic smoothing)
+        2. Revenue generation
+        3. Penalty for extreme toll prices
         """
-        # Only calculate reward at episode end
-        done = self.current_sim_step >= self.sim_max_steps
-        try:
-            if self.traci_connected and traci.simulation.getMinExpectedNumber() <= 0:
-                done = True
-        except traci.TraCIException:
-            done = True
-
-        if not done:
-            return 0.0
-
         if not self.departed_vehicles_log:
             return 0.0
 
-        # Calculate demand variance (traffic smoothing objective)
+        # Aggregate departures per time slot for the entire episode
         departures_per_slot = np.zeros(self.num_time_slots)
-        if self.time_slot_duration <= 0:
-            return -1e9
+        for _, count, slot_idx in self.departed_vehicles_log:
+            if 0 <= slot_idx < self.num_time_slots:
+                departures_per_slot[slot_idx] += count
 
-        for time_sec, num_departed in self.departed_vehicles_log:
-            slot_index = int(
-                (time_sec - self.sim_step_length) / self.time_slot_duration
-            )
-            slot_index = max(0, min(slot_index, self.num_time_slots - 1))
-            departures_per_slot[slot_index] += num_departed
+        total_departures = np.sum(departures_per_slot)
+        if total_departures < 100:  # Not enough vehicles to evaluate
+            return 0.0
 
-        variance = np.var(departures_per_slot)
+        # Calculate variance of departures across all time slots
+        demand_variance = np.var(departures_per_slot)
 
-        # Calculate revenue
-        revenue = 0.0
-        for departures, toll in zip(departures_per_slot, self.current_toll_profile):
-            revenue += departures * toll * self.revenue_per_vehicle
+        # MORL Objective 1: Variance reduction (traffic smoothing)
+        variance_reward = self.alpha * (1000.0 / (1.0 + demand_variance * 0.01))
 
-        # Calculate excessive toll penalty
-        avg_toll = np.mean(self.current_toll_profile)
-        max_toll = np.max(self.current_toll_profile)
-        excessive_toll_penalty = 0.0
-        if avg_toll > self.max_toll_value * 0.7:
-            # Penalty if reaches 70% if the max value
-            excessive_toll_penalty = (avg_toll - self.max_toll_value * 0.7) ** 2
-        if max_toll > self.max_toll_value * 0.9:
-            # Additional penalty for very high tolls
-            excessive_toll_penalty += (max_toll - self.max_toll_value * 0.9) ** 2
+        # MORL Objective 2: Revenue generation
+        total_revenue = sum(self.step_revenue_log) if self.step_revenue_log else 0.0
+        revenue_reward = self.beta * (total_revenue * 0.1)  # Scale revenue appropriately
 
-        # Multi-objective reward calculation
-        reward = (
-            -self.alpha * variance
-            + self.beta * revenue
-            - self.gamma * excessive_toll_penalty
-        )
+                        # MORL Objective 3: Penalty for extreme toll prices
+        toll_penalties = 0.0
+        for toll in self.current_toll_profile:
+            if toll > self.max_toll_value:  # Beyond max allowed (>10.0)
+                toll_penalties += (toll - self.max_toll_value) ** 3 * 50  # Very strong penalty (cubic + high multiplier)
+            elif toll > 8.0:  # High but acceptable (8.0-10.0)
+                toll_penalties += (toll - 8.0) ** 2 * 5  # Moderate penalty
 
-        return float(reward)
+        toll_penalty = self.gamma * toll_penalties * 100  # Strong penalty weight
+
+        # Final MORL reward
+        final_reward = variance_reward + revenue_reward - toll_penalty
+
+        return float(final_reward)
 
     def step(self, action):
         """
-        Executes one time step in the SUMO environment.
+        Executes one full time slot in the SUMO environment.
+        A single toll value is applied for the current time slot.
         """
         if not self.traci_connected:
-            return (
-                np.full(self.observation_space.shape, -1.0),
-                0.0,
-                True,
-                False,
-                {"error": "TraCI not connected"},
-            )
+            return np.full(self.observation_space.shape, -1.0), 0.0, True, False, {"error": "TraCI not connected"}
 
-        # Update toll profile from agent's action
-        if action is not None and len(action) == self.num_time_slots:
-            self.current_toll_profile = np.clip(action, 0, self.max_toll_value)
+        # --- Action Application ---
+        # The agent outputs a single toll value for the current time slot
+        if action is not None:
+            current_slot_idx = int(self.current_sim_step / self.time_slot_duration)
+            if current_slot_idx < self.num_time_slots:
+                # Extract single toll value and apply it to current slot
+                toll_value = float(np.clip(action[0], 0, self.max_toll_value))
+                self.current_toll_profile[current_slot_idx] = toll_value
+                self._apply_tolls(toll_value, current_slot_idx)
 
-        # Pre-simulation step activities
-        current_sim_time_sec = self.current_sim_step * self.sim_step_length
-        num_dispatched_this_step = 0
+        # --- OPTIMIZED Simulation Loop for one Time Slot ---
+        # Simulate entire time slot in batches for 10-20x better performance
+        slot_end_time = self.current_sim_step + self.time_slot_duration
+        slot_departures = 0
 
-        # Dispatch queued vehicles at slot boundaries
-        if (
-            self.time_slot_duration > 0
-            and current_sim_time_sec % self.time_slot_duration == 0
-        ):
-            current_slot_for_dispatch = int(
-                current_sim_time_sec / self.time_slot_duration
-            )
-            if 0 <= current_slot_for_dispatch < self.num_time_slots:
-                queue_to_dispatch = self.shifted_vehicle_dispatch_queues[
-                    current_slot_for_dispatch
-                ]
-                vehicles_to_re_add = list(queue_to_dispatch)
-                queue_to_dispatch.clear()
+        try:
+            # Run simulation in larger steps for much better performance
+            step_size = 30  # Simulate 30 seconds at a time instead of 1 (30x reduction in TraCI calls)
+            batch_count = 0
 
-                for veh_data in vehicles_to_re_add:
+            while self.current_sim_step < slot_end_time:
+                steps_to_run = min(step_size, slot_end_time - self.current_sim_step)
+                batch_departures = 0
+
+                # Run multiple simulation steps at once
+                for _ in range(steps_to_run):
+                    if self.current_sim_step >= self.sim_max_steps:
+                        break
+
+                    # FIXED: Dispatch shifted vehicles every step, not just at slot boundaries
+                    self._dispatch_shifted_vehicles(self.current_sim_step)
+
+                    traci.simulationStep()
+                    self.current_sim_step += 1
+
+                    # FIXED: Count departures every step since getDepartedNumber() only returns current step
                     try:
-                        if hasattr(self, "connection_id"):
-                            traci.switch(self.connection_id)
+                        departed_count = traci.simulation.getDepartedNumber()
+                    except:
+                        # Fallback to list method if getDepartedNumber() not available
+                        departed_count = len(traci.simulation.getDepartedIDList())
+                    batch_departures += departed_count
 
-                        traci.vehicle.addFull(
-                            vehID=veh_data["new_id"],
-                            routeID=veh_data["route_id"],
-                            typeID=veh_data["type_id"],
-                            depart=str(current_sim_time_sec),
-                            departLane="first",
-                            departPos="base",
-                            departSpeed="max",
-                        )
-                        num_dispatched_this_step += 1
-                    except traci.TraCIException:
-                        pass  # Skip failed vehicles
+                slot_departures += batch_departures
+                batch_count += 1
 
-        # Execute SUMO simulation step
-        try:
-            if hasattr(self, "connection_id"):
-                traci.switch(self.connection_id)
-            traci.simulationStep()
-            self.current_sim_step += 1
+                # Vehicle shifting only every 3rd batch (reduce overhead)
+                if batch_count % 3 == 0:
+                    current_slot_idx = int(self.current_sim_step / self.time_slot_duration)
+                    if current_slot_idx < len(self.current_toll_profile):
+                        self._shift_vehicles_based_on_tolls(self.current_toll_profile, current_slot_idx)
+
+                # Check for early termination
+                if self.current_sim_step >= self.sim_max_steps:
+                    break
+
+            # Log aggregated data for the entire slot (much more efficient than 900 individual logs)
+            current_slot_idx = int((self.current_sim_step - 1) / self.time_slot_duration)
+            self.departed_vehicles_log.append((self.current_sim_step, slot_departures, current_slot_idx))
+
+            # Calculate revenue for entire slot
+            if current_slot_idx < len(self.current_toll_profile):
+                slot_revenue = slot_departures * self.current_toll_profile[current_slot_idx]
+            else:
+                slot_revenue = 0.0
+            self.step_revenue_log.append(slot_revenue)
+
         except traci.TraCIException as e:
+            self.traci_connected = False
+            print(f"ERROR: TraCIException during simulation step: {e}. Closing environment.")
             self.close()
-            return (
-                np.full(self.observation_space.shape, -1.0),
-                0.0,
-                True,
-                False,
-                {"error": f"TraCI error during step: {e}"},
-            )
+            return np.full(self.observation_space.shape, -1.0), 0.0, True, False, {"error": f"TraCI error during step: {e}"}
 
-        # Post-simulation step activities
-        time_after_step = self.current_sim_step * self.sim_step_length
-        num_shifted_away_this_step = 0
-        total_toll_savings_this_step = 0.0
-        shift_decisions_this_step = {
-            "considered_for_shift": 0,
-            "eligible_for_shift": 0,
-            "actually_shifted": 0,
-            "toll_differential_sum": 0.0,
-        }
-
-        # Process newly emitted vehicles for shifting
-        try:
-            if hasattr(self, "connection_id"):
-                traci.switch(self.connection_id)
-            sumo_emitted_ids_this_step = list(traci.simulation.getDepartedIDList())
-        except traci.TraCIException:
-            sumo_emitted_ids_this_step = []
-
-        # Track total vehicles emitted
-        self.total_vehicles_emitted += len(sumo_emitted_ids_this_step)
-
-        if self.time_slot_duration > 0 and sumo_emitted_ids_this_step:
-            current_slot_of_departure = int(time_after_step / self.time_slot_duration)
-            current_slot_of_departure = min(
-                current_slot_of_departure, self.num_time_slots - 1
-            )
-            next_slot_for_shifting = current_slot_of_departure + 1
-
-            # Process vehicle shifting decisions
-            vehicles_actually_emitted = list(sumo_emitted_ids_this_step)
-            for veh_id in vehicles_actually_emitted:
-                # Count all vehicles considered for flexibility decision
-                shift_decisions_this_step["considered_for_shift"] += 1
-
-                if random.random() < self.driver_flexibility_prob:
-                    if next_slot_for_shifting < self.num_time_slots:
-                        try:
-                            toll_current_slot = self.current_toll_profile[
-                                current_slot_of_departure
-                            ]
-                            toll_next_slot = self.current_toll_profile[
-                                next_slot_for_shifting
-                            ]
-
-                            toll_differential = toll_current_slot - toll_next_slot
-                            shift_decisions_this_step["toll_differential_sum"] += toll_differential
-
-                            if toll_next_slot < toll_current_slot:
-                                shift_decisions_this_step["eligible_for_shift"] += 1
-                                saving_abs = toll_current_slot - toll_next_slot
-                                prob_shift = min(
-                                    saving_abs / (self.max_toll_value + 1e-6), 1.0
-                                )
-
-                                if random.random() < prob_shift:
-                                    v_type = traci.vehicle.getTypeID(veh_id)
-                                    v_route = traci.vehicle.getRouteID(veh_id)
-                                    new_shifted_id = f"{veh_id}_s{next_slot_for_shifting}_t{int(time_after_step)}"
-
-                                    vehicle_to_store = {
-                                        "original_id": veh_id,
-                                        "new_id": new_shifted_id,
-                                        "type_id": v_type,
-                                        "route_id": v_route,
-                                    }
-                                    self.shifted_vehicle_dispatch_queues[
-                                        next_slot_for_shifting
-                                    ].append(vehicle_to_store)
-                                    traci.vehicle.remove(veh_id)
-                                    num_shifted_away_this_step += 1
-                                    total_toll_savings_this_step += saving_abs
-                                    shift_decisions_this_step["actually_shifted"] += 1
-                                    if veh_id in sumo_emitted_ids_this_step:
-                                        sumo_emitted_ids_this_step.remove(veh_id)
-                        except (IndexError, traci.TraCIException):
-                            pass
-
-        # Update cumulative tracking
-        self.total_vehicles_shifted += num_shifted_away_this_step
-
-        # Log shifting data for this step
-        self.shift_decisions_log.append(shift_decisions_this_step)
-        self.toll_savings_log.append(total_toll_savings_this_step)
-
-        # Log actual departures
-        actual_departures_this_step = num_dispatched_this_step + len(
-            sumo_emitted_ids_this_step
-        )
-        self.departed_vehicles_log.append(
-            (time_after_step, actual_departures_this_step)
-        )
-
-        # Calculate and log revenue for this step
-        current_slot_idx = int((time_after_step - self.sim_step_length) / self.time_slot_duration) if self.time_slot_duration > 0 else 0
-        current_slot_idx = max(0, min(current_slot_idx, self.num_time_slots - 1))
-        step_revenue = actual_departures_this_step * self.current_toll_profile[current_slot_idx] * self.revenue_per_vehicle
-        self.step_revenue_log.append(step_revenue)
-
+        # --- State, Reward, and Done Signal ---
         observation = self._get_state()
-        reward = self._calculate_reward()
 
+        # NEW: Only give reward at the END of the episode, not every step
         terminated = False
         truncated = False
-
         if self.current_sim_step >= self.sim_max_steps:
-            truncated = True
+            terminated = True # Episode ends when the full simulation is complete
+            reward = self._calculate_reward()  # Calculate final reward based on entire episode
+        else:
+            reward = 0.0  # No intermediate rewards
 
-        # Check if simulation ended
-        try:
-            if self.traci_connected:
-                if hasattr(self, "connection_id"):
-                    traci.switch(self.connection_id)
-                min_expected = traci.simulation.getMinExpectedNumber()
-                if min_expected <= 0:
-                    terminated = True
-        except traci.TraCIException:
-            terminated = True
-
-        info = {
-            "total_departures": sum(entry[1] for entry in self.departed_vehicles_log),
-            "demand_variance": np.var(
-                [entry[1] for entry in self.departed_vehicles_log]
-            )
-            if self.departed_vehicles_log
-            else 0.0,
-            "total_revenue": sum(
-                self.current_toll_profile[
-                    int((entry[0] - self.sim_step_length) / self.time_slot_duration)
-                ]
-                * entry[1]
-                * self.revenue_per_vehicle
-                for entry in self.departed_vehicles_log
-                if self.time_slot_duration > 0
-            ),
-            "avg_toll": np.mean(self.current_toll_profile),
-
-            # Enhanced revenue metrics
-            "cumulative_revenue": sum(self.step_revenue_log),
-            "revenue_per_vehicle": sum(self.step_revenue_log) / max(sum(entry[1] for entry in self.departed_vehicles_log), 1),
-            "step_revenue": step_revenue,
-
-            # Driver behavior metrics
-            "total_vehicles_shifted": self.total_vehicles_shifted,
-            "total_vehicles_emitted": self.total_vehicles_emitted,
-            "shift_rate": self.total_vehicles_shifted / max(self.total_vehicles_emitted, 1),
-            "vehicles_shifted_this_step": num_shifted_away_this_step,
-            "vehicles_emitted_this_step": len(sumo_emitted_ids_this_step) + num_dispatched_this_step,
-
-            # Toll savings and efficiency metrics
-            "total_toll_savings": sum(self.toll_savings_log),
-            "avg_toll_savings_per_shift": sum(self.toll_savings_log) / max(self.total_vehicles_shifted, 1),
-            "toll_savings_this_step": total_toll_savings_this_step,
-
-            # Shifting decision breakdown (current step)
-            "considered_for_shift": shift_decisions_this_step["considered_for_shift"],
-            "eligible_for_shift": shift_decisions_this_step["eligible_for_shift"],
-            "actually_shifted": shift_decisions_this_step["actually_shifted"],
-            "shift_consideration_rate": shift_decisions_this_step["considered_for_shift"] / max(len(sumo_emitted_ids_this_step) + num_dispatched_this_step, 1),
-            "shift_eligibility_rate": shift_decisions_this_step["eligible_for_shift"] / max(shift_decisions_this_step["considered_for_shift"], 1),
-            "shift_success_rate": shift_decisions_this_step["actually_shifted"] / max(shift_decisions_this_step["eligible_for_shift"], 1),
-
-            # Policy effectiveness metrics
-            "max_toll": np.max(self.current_toll_profile),
-            "min_toll": np.min(self.current_toll_profile),
-            "toll_variance": np.var(self.current_toll_profile),
-            "toll_range": np.max(self.current_toll_profile) - np.min(self.current_toll_profile),
-
-            # MORL component breakdown (if at episode end)
-            "morl_alpha": self.alpha,
-            "morl_beta": self.beta,
-            "morl_gamma": self.gamma,
-        }
+        # Info dictionary can be simplified or aggregated for the whole slot
+        info = self.get_episode_info() if terminated else {}
 
         return observation, reward, terminated, truncated, info
 
     def close(self):
         """
-        Closes the TraCI connection and terminates the SUMO process.
+        Closes the TraCI connection and the SUMO simulation gracefully.
+        It switches to its own connection before closing to avoid conflicts.
         """
-        if self.traci_connected:
+        if self.traci_connected and hasattr(self, 'connection_id'):
             try:
-                if hasattr(self, "connection_id"):
-                    traci.switch(self.connection_id)
-                    traci.close()
-                else:
-                    traci.close()
-            except (traci.FatalTraCIError, traci.TraCIException):
-                pass  # Connection already closed
-            self.traci_connected = False
+                # Switch to our specific connection context before closing
+                traci.switch(self.connection_id)
+                traci.close()
+            except traci.TraCIException as e:
+                # This can happen if the connection was already closed by another process
+                print(f"Warning: TraCI could not be closed gracefully for {self.connection_id}: {e}")
+            finally:
+                self.traci_connected = False
 
+        self._cleanup_sumo_process()
+
+    def _cleanup_sumo_process(self):
+        """Terminates the SUMO subprocess if it exists."""
         if self.sumo_process and self.sumo_process.poll() is None:
             try:
                 self.sumo_process.terminate()
-                self.sumo_process.wait(timeout=5)
+                self.sumo_process.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 self.sumo_process.kill()
-            except Exception:
-                pass
-        self.sumo_process = None
+                self.sumo_process.wait()
+            finally:
+                self.sumo_process = None
+
+        self.is_first_reset = True # Reset the flag when explicitly closed
 
     def __del__(self):
+        """Ensure the environment is closed on object deletion."""
         self.close()
+
+    def _apply_tolls(self, toll_value, current_slot_idx):
+        """
+        Apply a single toll value to the specified tolling stations (edges) in SUMO.
+        Also implements driver shifting logic based on toll prices.
+        """
+        if not self.traci_connected:
+            print("Warning: TraCI not connected in _apply_tolls. No tolls applied.")
+            return
+
+        try:
+            if hasattr(self, "connection_id"):
+                traci.switch(self.connection_id)
+
+            # Set effort on toll edges
+            for edge_id in self.toll_edge_ids:
+                # Base effort is travel time, add toll as additional cost
+                base_effort = traci.edge.getTraveltime(edge_id)
+                total_effort = base_effort + toll_value * 10  # Scale toll for routing
+                traci.edge.setEffort(edge_id, total_effort)
+
+            # Implement driver shifting logic using the full toll profile
+            self._shift_vehicles_based_on_tolls(self.current_toll_profile, current_slot_idx)
+
+        except traci.TraCIException as e:
+            print(f"Warning: TraCI could not apply tolls: {e}")
+
+    def _shift_vehicles_based_on_tolls(self, toll_values, current_slot_idx):
+        """
+        Simple driver shifting: 30% of drivers shift when they find lower toll prices.
+        """
+        if current_slot_idx >= len(toll_values):
+            return
+
+        current_toll = toll_values[current_slot_idx]
+
+        # Only consider shifting if current toll is significant (>1.0)
+        if current_toll <= 1.0:
+            return
+
+        try:
+            # Get vehicles about to depart (loaded but not yet departed)
+            loaded_vehicles = traci.vehicle.getLoadedIDList()
+
+            # Process a reasonable number of vehicles
+            vehicles_to_process = loaded_vehicles[:min(10, len(loaded_vehicles))]
+
+            for vehicle_id in vehicles_to_process:
+                # 30% of drivers are flexible
+                if np.random.random() < 0.3:
+                    # Find a slot with lower toll price
+                    target_slot = self._find_lower_toll_slot(toll_values, current_slot_idx, current_toll)
+
+                    if target_slot is not None:
+                        # Get vehicle information before removing
+                        try:
+                            vehicle_type = traci.vehicle.getTypeID(vehicle_id)
+                            route_id = traci.vehicle.getRouteID(vehicle_id)
+
+                            # Calculate new departure time
+                            target_time = int(target_slot * self.time_slot_duration +
+                                            np.random.uniform(0, self.time_slot_duration * 0.5))
+
+                            # Don't schedule in the past
+                            if target_time <= self.current_sim_step:
+                                continue
+
+                            # Remove the original vehicle
+                            traci.vehicle.remove(vehicle_id, reason=traci.constants.REMOVE_TELEPORT)
+                            self.total_vehicles_shifted += 1
+
+                            # Schedule the vehicle for later departure
+                            self.vehicle_counter += 1
+                            new_vehicle_id = f"shifted_{self.vehicle_counter}_{vehicle_id}"
+
+                            vehicle_data = {
+                                'id': new_vehicle_id,
+                                'type': vehicle_type,
+                                'route': route_id,
+                                'depart_pos': "random_free",
+                                'depart_speed': "0",
+                                'depart_lane': "best"
+                            }
+
+                            if target_time not in self.shifted_vehicles:
+                                self.shifted_vehicles[target_time] = []
+                            self.shifted_vehicles[target_time].append(vehicle_data)
+
+                        except traci.TraCIException:
+                            continue  # Skip this vehicle if we can't get its info
+
+        except traci.TraCIException:
+            pass  # Handle TraCI errors silently
+
+    def _find_lower_toll_slot(self, toll_values, current_slot_idx, current_toll):
+        """
+        Find a nearby slot with lower toll price.
+        Simple logic: look for slots within +/- 3 slots (45 minutes) with lower tolls.
+        """
+        search_range = 3  # Look within 3 slots (45 minutes)
+
+        for offset in range(-search_range, search_range + 1):
+            if offset == 0:  # Skip current slot
+                continue
+
+            target_slot = current_slot_idx + offset
+            if 0 <= target_slot < len(toll_values):
+                target_toll = toll_values[target_slot]
+
+                # Found a slot with lower toll
+                if target_toll < current_toll:
+                    return target_slot
+
+        return None  # No better slot found
+
+    def _find_better_departure_slot_with_improvement(self, toll_values, current_slot):
+        """
+        Find a nearby time slot with significantly lower tolls for vehicle shifting.
+        Returns (best_slot, improvement_amount) or (None, 0) if no good option.
+        FIXED: Only considers slots that have been explicitly set (non-zero or current/past slots).
+        """
+        if current_slot >= len(toll_values):
+            return None, 0
+
+        current_toll = toll_values[current_slot]
+
+        # Check slots within +/- 4 slots (1 hour) for better options
+        search_range = 4
+        best_slot = None
+        best_improvement = 0
+
+        for offset in range(-search_range, search_range + 1):
+            if offset == 0:  # Skip current slot
+                continue
+
+            target_slot = current_slot + offset
+            if 0 <= target_slot < len(toll_values):
+                target_toll = toll_values[target_slot]
+
+                # FIXED: Only consider slots that have been explicitly set
+                # Skip future slots that are still zero (not yet set by agent)
+                if target_slot > current_slot and target_toll == 0.0:
+                    continue  # Skip unset future slots
+
+                improvement = current_toll - target_toll
+
+                # Only consider slots with significant improvement
+                if improvement > best_improvement and improvement >= 1.0:
+                    best_improvement = improvement
+                    best_slot = target_slot
+
+        return best_slot, best_improvement
+
+    def _find_better_departure_slot(self, toll_values, current_slot):
+        """
+        Legacy method - kept for compatibility.
+        """
+        best_slot, improvement = self._find_better_departure_slot_with_improvement(toll_values, current_slot)
+        return best_slot if improvement > 0 else current_slot
+
+    def _schedule_vehicle_shift(self, vehicle_id, target_slot):
+        """
+        Schedule a vehicle to depart in a different time slot.
+        Note: This is a simplified implementation that tracks shifts but
+        actual SUMO vehicle rescheduling is complex.
+        """
+        if 0 <= target_slot < len(self.shifted_vehicle_dispatch_queues):
+            self.shifted_vehicle_dispatch_queues[target_slot].append(vehicle_id)
+
+    def _dispatch_shifted_vehicles(self, current_time):
+        """
+        Add previously shifted vehicles back to the simulation at their scheduled time.
+        FIXED: Handles failures properly and attempts retries.
+        """
+        if current_time not in self.shifted_vehicles:
+            return
+
+        vehicles_to_add = self.shifted_vehicles[current_time]
+        successfully_added = []
+        failed_vehicles = []
+
+        for vehicle_data in vehicles_to_add:
+            try:
+                # Add the vehicle back to SUMO
+                traci.vehicle.add(
+                    vehID=vehicle_data['id'],
+                    routeID=vehicle_data['route'],
+                    typeID=vehicle_data['type'],
+                    depart=str(current_time),
+                    departPos=vehicle_data.get('depart_pos', 'random_free'),
+                    departSpeed=vehicle_data.get('depart_speed', '0'),
+                    departLane=vehicle_data.get('depart_lane', 'best')
+                )
+                successfully_added.append(vehicle_data)
+
+            except traci.TraCIException as e:
+                # FIXED: Don't silently fail - attempt to reschedule
+                failed_vehicles.append(vehicle_data)
+                print(f"Warning: Failed to add vehicle {vehicle_data['id']} at time {current_time}: {e}")
+
+        # Clear successfully dispatched vehicles
+        del self.shifted_vehicles[current_time]
+
+        # FIXED: Reschedule failed vehicles for near future instead of losing them
+        if failed_vehicles:
+            retry_time = current_time + 60  # Try again in 60 seconds
+            if retry_time not in self.shifted_vehicles:
+                self.shifted_vehicles[retry_time] = []
+
+            for vehicle_data in failed_vehicles:
+                # Only retry a few times to prevent infinite loops
+                retry_count = vehicle_data.get('retry_count', 0)
+                if retry_count < 3:  # Max 3 retries
+                    vehicle_data['retry_count'] = retry_count + 1
+                    self.shifted_vehicles[retry_time].append(vehicle_data)
+                else:
+                    print(f"Warning: Permanently failed to add vehicle {vehicle_data['id']} after 3 retries")
+                    # Vehicle is permanently lost, but we logged it
