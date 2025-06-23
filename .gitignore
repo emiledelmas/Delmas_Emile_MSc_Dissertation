@@ -112,3 +112,4 @@ Thumbs.db
 # Git submodules (if not needed)
 01_background_rl/PPO-Single-File-Notebook-Implementation/
 05_report/overleaf_report/
+04_workspace/ITS/workspace/output/tripinfo.out.xml
