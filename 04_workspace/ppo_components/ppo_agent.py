@@ -167,7 +167,7 @@ class PPO:
         """
         Returns a dictionary of the last recorded PPO metrics.
         """
-        if hasattr(self, '_last_losses'):
+        if hasattr(self, "_last_losses"):
             return self._last_losses
         # Return empty values if no losses have been recorded yet
         return {
@@ -251,11 +251,17 @@ class PPO:
                     reward_std = np.std(self._reward_history)
                     reward_mean = np.mean(self._reward_history)
                     if reward_std > self._reward_std_threshold:
-                        print(f"WARNING: High reward variance detected - std={reward_std:.2f}, mean={reward_mean:.2f}")
-                        print(f"Recent rewards: {[f'{r:.2f}' for r in self._reward_history[-5:]]}")
+                        print(
+                            f"WARNING: High reward variance detected - std={reward_std:.2f}, mean={reward_mean:.2f}"
+                        )
+                        print(
+                            f"Recent rewards: {[f'{r:.2f}' for r in self._reward_history[-5:]]}"
+                        )
 
                 # FIXED: Extract demand data BEFORE reset while data is still available
-                print(f"DEBUG: About to extract demand data for episode {self.episode_count}")
+                print(
+                    f"DEBUG: About to extract demand data for episode {self.episode_count}"
+                )
                 try:
                     demand_log_data = self.sumo_logger.extract_and_log_demand_data(
                         env, self.episode_count, self.global_step
@@ -265,19 +271,25 @@ class PPO:
 
                     # Add revenue and driver behavior metrics from environment info
                     if info:
-                        log_data.update({
-                            'total_departures': info.get('total_departures', 0),
-                            'demand_variance': info.get('demand_variance', 0),
-                            'total_revenue': info.get('total_revenue', 0),
-                            'num_vehicles_shifted': info.get('num_vehicles_shifted', 0)
-                        })
+                        log_data.update(
+                            {
+                                "total_departures": info.get("total_departures", 0),
+                                "demand_variance": info.get("demand_variance", 0),
+                                "total_revenue": info.get("total_revenue", 0),
+                                "num_vehicles_shifted": info.get(
+                                    "num_vehicles_shifted", 0
+                                ),
+                            }
+                        )
 
                     wandb.log(log_data)
                 except Exception as e:
                     print(f"ERROR: Failed to log demand data - {e}")
 
-                self._last_obs, _ = env.reset() # Reset env
-                print(f"Episode {self.episode_count} finished, reward {self._episode_reward:.2f}")
+                self._last_obs, _ = env.reset()  # Reset env
+                print(
+                    f"Episode {self.episode_count} finished, reward {self._episode_reward:.2f}"
+                )
                 self._episode_reward = 0
                 self.episode_count += 1
 
@@ -292,7 +304,7 @@ class PPO:
             env,
             f"{output_dir}/ppo_episode_{self.episode_count}",
             episode_trigger=lambda x: True,  # Record the whole episode
-            name_prefix=f"eval-ep{self.episode_count}"
+            name_prefix=f"eval-ep{self.episode_count}",
         )
 
         obs, _ = video_env.reset()
@@ -300,7 +312,11 @@ class PPO:
         total_reward = 0
         while not done:
             with torch.no_grad():
-                action, _, _ = self.actor_critic.act(torch.tensor(obs, dtype=torch.float32, device=self.device).unsqueeze(0))
+                action, _, _ = self.actor_critic.act(
+                    torch.tensor(
+                        obs, dtype=torch.float32, device=self.device
+                    ).unsqueeze(0)
+                )
 
             if self.continous_action:
                 action = action.cpu().numpy()
@@ -312,13 +328,15 @@ class PPO:
             total_reward += reward
 
         video_env.close()
-        print(f"Evaluation episode {self.episode_count} finished, reward: {total_reward:.2f}. Video saved.")
+        print(
+            f"Evaluation episode {self.episode_count} finished, reward: {total_reward:.2f}. Video saved."
+        )
         return total_reward
 
     def compute_loss(self, data):
         """calculate the loss of the actor and critic"""
-        entropy, new_logprob, new_values = self.actor_critic.logprob_ent_from_state_acton(
-            data["obs"], data["actions"]
+        entropy, new_logprob, new_values = (
+            self.actor_critic.logprob_ent_from_state_acton(data["obs"], data["actions"])
         )
 
         logprobs = data["logp"]
@@ -361,13 +379,13 @@ class PPO:
         data = self.memory.get_all()
 
         # Convert numpy arrays to tensors
-        obs = torch.tensor(data['obs'], dtype=torch.float32, device=self.device)
-        act = torch.tensor(data['act'], dtype=torch.float32, device=self.device)
-        rtg = torch.tensor(data['rtg'], dtype=torch.float32, device=self.device)
-        adv = torch.tensor(data['adv'], dtype=torch.float32, device=self.device)
-        logp = torch.tensor(data['logp'], dtype=torch.float32, device=self.device)
+        obs = torch.tensor(data["obs"], dtype=torch.float32, device=self.device)
+        act = torch.tensor(data["act"], dtype=torch.float32, device=self.device)
+        rtg = torch.tensor(data["rtg"], dtype=torch.float32, device=self.device)
+        adv = torch.tensor(data["adv"], dtype=torch.float32, device=self.device)
+        logp = torch.tensor(data["logp"], dtype=torch.float32, device=self.device)
 
-        num_samples = len(data['obs'])
+        num_samples = len(data["obs"])
         if num_samples == 0:
             print("Warning: PPO update called with no data.")
             return
@@ -385,7 +403,7 @@ class PPO:
                     actions=act[minibatch_inds],
                     returns=rtg[minibatch_inds],
                     adv=adv[minibatch_inds],
-                    logp=logp[minibatch_inds]
+                    logp=logp[minibatch_inds],
                 )
 
                 loss = self.compute_loss(minibatch)
@@ -408,7 +426,7 @@ class PPO:
         self._episode_reward = 0
 
         # Create a progress bar for training iterations
-        pbar = tnrange(self.max_training_iter, desc='Training Progress')
+        pbar = tnrange(self.max_training_iter, desc="Training Progress")
 
         for i in pbar:
             # Rollout to collect experience
@@ -418,11 +436,15 @@ class PPO:
             self.optimise()
 
             # Update the progress bar with useful info
-            pbar.set_postfix({
-                "Episode": self.episode_count,
-                "Last Reward": f"{self._reward_history[-1]:.2f}" if self._reward_history else "N/A",
-                "Early Stops": self._early_stop_count,
-            })
+            pbar.set_postfix(
+                {
+                    "Episode": self.episode_count,
+                    "Last Reward": f"{self._reward_history[-1]:.2f}"
+                    if self._reward_history
+                    else "N/A",
+                    "Early Stops": self._early_stop_count,
+                }
+            )
 
             # Evaluate and record a video periodically
             if self.episode_count % 20 == 0:

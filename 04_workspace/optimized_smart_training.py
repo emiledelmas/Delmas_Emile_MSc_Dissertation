@@ -20,6 +20,7 @@ import random
 from datetime import datetime
 from typing import Dict, List, Tuple
 import wandb
+from tqdm import tqdm
 
 # Import components
 from sumo_env import SumoEnv
@@ -70,8 +71,17 @@ def create_training_environment(
         sumo_cfg_file="ITS/workspace/M50_simulation.sumo.cfg",
         toll_edge_ids=["106130759", "360361373", "48290550", "4414080#0", "4402297"],
         sim_max_steps=sim_duration,
+        start_time_seconds=start_time,
         time_slot_duration=900,  # 15 minutes
         sumo_gui=False,
+        sim_step_length=1,  # 10 seconds per step for reasonable speed
+    )
+
+    print(
+        f"   🔧 Environment: max_steps={env.sim_max_steps}, step_length={env.sim_step_length}"
+    )
+    print(
+        f"   🔧 Expected episode steps: {env.sim_max_steps / env.sim_step_length:.0f}"
     )
 
     return env
@@ -85,10 +95,10 @@ def create_quick_evaluation_environment(
     eval_seed = 42 + episode_num * 7
 
     if eval_type == "peak_hours":
-        # Focus on both morning and evening peaks (6 hours total)
-        start_time = 6 * 3600  # 6:00 AM
-        duration = 6 * 3600  # 6 hours (6:00-12:00)
-        print(f"   ⚡ Quick eval: Peak hours (6:00-12:00, 6h)")
+        # Focus on just the 2-hour morning peak for faster signal
+        start_time = 7 * 3600  # 7:00 AM
+        duration = 2 * 3600  # 2 hours (7:00-9:00)
+        print(f"   ⚡ Quick eval: Morning Peak (7:00-9:00, 2h)")
     elif eval_type == "daily_sample":
         # Sample key periods: morning + afternoon + evening (8 hours)
         start_time = 7 * 3600  # 7:00 AM
@@ -109,7 +119,13 @@ def create_quick_evaluation_environment(
         time_slot_duration=900,
         sumo_gui=False,
         seed=eval_seed,
+        sim_step_length=1,  # Use same optimized step length as training
     )
+
+    print(
+        f"   🔧 Eval environment: max_steps={env.sim_max_steps}, step_length={env.sim_step_length}"
+    )
+    print(f"   🔧 Expected eval steps: {env.sim_max_steps / env.sim_step_length:.0f}")
 
     return env
 
@@ -127,18 +143,58 @@ def create_full_evaluation_environment(episode_num: int = 0) -> SumoEnv:
         time_slot_duration=900,
         sumo_gui=False,
         seed=eval_seed,
+        sim_step_length=1,  # Use same optimized step length
+    )
+
+    print(
+        f"   🔧 Full eval environment: max_steps={env.sim_max_steps}, step_length={env.sim_step_length}"
+    )
+    print(
+        f"   🔧 Expected full eval steps: {env.sim_max_steps / env.sim_step_length:.0f}"
     )
 
     return env
 
 
-def run_training_episode(agent: PPO, env: SumoEnv) -> Tuple[float, Dict]:
-    """Run a single training episode."""
+def run_training_episode_optimized(agent: PPO, env: SumoEnv) -> Tuple[float, Dict]:
+    """Run a single training episode with optimized performance."""
 
     obs, _ = env.reset()
     total_reward = 0.0
     step_count = 0
     done = False
+
+    # Collect experiences for the entire episode first
+    episode_experiences = []
+
+    # Create progress bar for the episode
+    # Estimate max steps based on simulation duration and step length
+    max_estimated_steps = int(env.sim_max_steps / env.sim_step_length)
+
+    # Debug information
+    print(
+        f"   📊 Episode setup: Duration={env.sim_max_steps}s, Step length={env.sim_step_length}s"
+    )
+    print(f"   📊 Estimated steps: {max_estimated_steps}")
+
+    # If the estimate seems too high, cap it at a reasonable value
+    if max_estimated_steps > 10000:
+        print(
+            f"   ⚠️  Estimate seems too high ({max_estimated_steps}), capping at 10000"
+        )
+        max_estimated_steps = 10000
+
+    pbar = tqdm(
+        total=max_estimated_steps,
+        desc="Episode Progress",
+        unit="steps",
+        leave=False,
+        ncols=100,
+        bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}] Reward: {postfix}",
+    )
+
+    episode_start_time = time.time()
+    max_episode_duration = 600  # 10 minutes max per episode
 
     while not done:
         with torch.no_grad():
@@ -149,31 +205,72 @@ def run_training_episode(agent: PPO, env: SumoEnv) -> Tuple[float, Dict]:
         next_obs, reward, terminated, truncated, info = env.step(action)
         done = terminated or truncated
 
-        # Handle environment errors gracefully
-        if "error" in info:
-            print(f"   ⚠️ Environment error: {info['error']}")
-            print(f"   🔄 Skipping current episode and continuing...")
-            return total_reward, {"error": info["error"], "step_count": step_count}
-
-        agent.memory.push(obs, action, reward, value.item(), action_logprob.item())
+        # Store experience for later processing
+        episode_experiences.append(
+            (obs, action, reward, value.item(), action_logprob.item())
+        )
 
         total_reward += reward
         step_count += 1
         obs = next_obs
 
-    # Calculate final value for GAE
-    with torch.no_grad():
-        obs_tensor = torch.FloatTensor(obs).unsqueeze(0)
-        last_value = (
-            agent.actor_critic.get_value(obs_tensor).item() if not done else 0.0
-        )
+        # Update progress bar
+        pbar.update(1)
+        pbar.set_postfix_str(f"{total_reward:.2f}")
 
-    agent.memory.GAE_cal(last_value)
+        # Update total if we exceed the estimate
+        if step_count > pbar.total:
+            pbar.total = step_count + 100  # Add some buffer
 
-    # Update agent if we have enough experiences
-    if agent.memory.idx >= agent.minibatch_size:
-        agent.optimise()
-        agent.memory.clear_memory()
+        # Safety check: if episode is taking too long, terminate it
+        episode_duration = time.time() - episode_start_time
+        if episode_duration > max_episode_duration:
+            print(
+                f"\n   ⚠️ Episode timeout after {episode_duration:.1f}s ({step_count} steps). Terminating early."
+            )
+            done = True
+            break
+
+        # Safety check: if step count is unreasonably high, terminate
+        if step_count > 50000:  # Reasonable maximum
+            print(f"\n   ⚠️ Step count too high ({step_count}). Terminating early.")
+            done = True
+            break
+
+    # Process all experiences at once at the end of the episode
+    if episode_experiences:
+        # Add all experiences to buffer
+        for (
+            exp_obs,
+            exp_action,
+            exp_reward,
+            exp_value,
+            exp_logprob,
+        ) in episode_experiences:
+            agent.memory.push(exp_obs, exp_action, exp_reward, exp_value, exp_logprob)
+
+        # Calculate final value for GAE
+        with torch.no_grad():
+            obs_tensor = torch.FloatTensor(obs).unsqueeze(0)
+            last_value = (
+                agent.actor_critic.get_value(obs_tensor).item() if not done else 0.0
+            )
+
+        # Calculate advantages for the entire buffer
+        agent.memory.GAE_cal(last_value)
+
+        # Perform single optimization at episode end
+        if agent.memory.idx >= agent.minibatch_size:
+            pbar.set_description("Optimizing agent...")
+            agent.optimise()
+    agent.memory.clear_memory()
+
+    # Close progress bar
+    pbar.close()
+
+    print(
+        f"[{time.strftime('%H:%M:%S')}] Episode complete. Steps: {step_count}, Reward: {total_reward:.2f}"
+    )
 
     episode_info = env.get_episode_info()
     episode_info.update(
@@ -201,8 +298,23 @@ def run_quick_evaluation(
     obs, _ = eval_env.reset()
     total_reward = 0.0
     done = False
+    step_count = 0
 
     agent.actor_critic.eval()
+
+    # Create progress bar for evaluation
+    max_estimated_steps = int(eval_env.sim_max_steps / eval_env.sim_step_length)
+    eval_pbar = tqdm(
+        total=max_estimated_steps,
+        desc="Quick Evaluation",
+        unit="steps",
+        leave=False,
+        ncols=100,
+        bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}] Reward: {postfix}",
+    )
+
+    eval_start_time = time.time()
+    max_eval_duration = 600  # 10 minutes max for quick eval
 
     while not done:
         with torch.no_grad():
@@ -216,6 +328,7 @@ def run_quick_evaluation(
         # Handle environment errors gracefully
         if "error" in info:
             print(f"   ⚠️ Quick evaluation error: {info['error']}")
+            eval_pbar.close()
             eval_env.close()
             agent.actor_critic.train()
             return {
@@ -229,8 +342,24 @@ def run_quick_evaluation(
             }
 
         total_reward += reward
+        step_count += 1
         obs = next_obs
 
+        # Update progress bar
+        eval_pbar.update(1)
+        eval_pbar.set_postfix_str(f"{total_reward:.2f}")
+
+        # Safety check: if evaluation is taking too long, terminate it
+        eval_duration = time.time() - eval_start_time
+        if eval_duration > max_eval_duration:
+            print(
+                f"\n   ⚠️ Quick eval timeout after {eval_duration:.1f}s ({step_count} steps). Terminating early."
+            )
+            done = True
+            break
+
+    # Close progress bar
+    eval_pbar.close()
     agent.actor_critic.train()
 
     eval_time = time.time() - start_time
@@ -492,21 +621,21 @@ def optimized_training_system(
         gamma=0.99,
         lamb=0.95,
         eps_clip=0.2,
-        K_epochs=5,
+        K_epochs=1,  # Reduced from 2 to 1 for faster optimization
         observation_space=temp_env.observation_space,
         action_space=temp_env.action_space,
-        num_cells=256,
-        layer_num=4,
+        num_cells=128,  # Reduced from 256 to 128 for faster computation
+        layer_num=3,  # Reduced from 4 to 3 for simpler network
         actor_lr=3e-4,
         critic_lr=1e-3,
-        memory_size=128,
-        minibatch_size=32,
+        memory_size=6000,  # Increased to match episode steps
+        minibatch_size=256,  # Reduced from 512 to 256 for faster batches
         max_training_iter=200,
         cal_total_loss=True,
         c1=1.0,
         c2=0.01,
-        early_stop=False,
-        kl_threshold=0.15,
+        early_stop=True,  # Enable early stopping to prevent unnecessary computation
+        kl_threshold=0.05,  # Lower threshold for faster early stopping
         parameters_hardshare=True,
         max_grad_norm=0.5,
         device=device,
@@ -545,7 +674,7 @@ def optimized_training_system(
 
         # Run training episode
         start_time = time.time()
-        total_reward, episode_info = run_training_episode(agent, env)
+        total_reward, episode_info = run_training_episode_optimized(agent, env)
         episode_time = time.time() - start_time
 
         env.close()
@@ -553,7 +682,22 @@ def optimized_training_system(
         # Check if episode failed due to environment error
         if "error" in episode_info:
             print(f"   ❌ Episode failed: {episode_info['error']}")
-            print(f"   🔄 Continuing to next episode...")
+            print(f"   🔄 Applying crash penalty and continuing...")
+            # Apply large negative reward for crashes
+            total_reward = -5000  # Large, fixed penalty for causing crashes
+            episode_info["crash_penalty"] = True
+            episode_info["total_reward"] = total_reward
+
+            # Still log the crash for learning
+            wandb.log(
+                {
+                    "episode": episode,
+                    "training_reward": total_reward,
+                    "crash_penalty": True,
+                    "training_time": episode_time,
+                    "period": period,
+                }
+            )
             continue
 
         print(f"   🎯 Period: {period}")

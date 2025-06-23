@@ -31,7 +31,9 @@ class PPOBuffer:
 
     def push(self, obs, act, rew, val, logp):
         if self.idx >= self.capacity:
-            print(f"Warning: Buffer full (idx={self.idx}, capacity={self.capacity}). Skipping experience.")
+            print(
+                f"Warning: Buffer full (idx={self.idx}, capacity={self.capacity}). Skipping experience."
+            )
             return
 
         self.obs_buf[self.idx] = obs
@@ -137,3 +139,6 @@ class PPOBuffer:
 
     def clear_memory(self):
         self.idx, self.path_idx = 0, 0
+
+    def is_full(self):
+        return self.idx >= self.capacity
