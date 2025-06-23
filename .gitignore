@@ -53,7 +53,6 @@ ipython_config.py
 !*.sumo.cfg
 !*routes.rou.xml
 !*network.net.xml
-!*emitters.emi.xml
 !*detectors.det.xml
 !*detectors.poi.xml
 !*trafficlights.add.xml
@@ -71,6 +70,11 @@ tripinfo.out_bck.xml
 loopsensordata.out.xml
 ssm.out.xml
 log.xml
+
+# Large emitter files (these can be very large)
+*emitters.emi.xml
+M50_emitters.emi.xml
+04_workspace/ITS/workspace/M50_emitters.emi.xml
 
 # WandB logs
 wandb/
