@@ -309,6 +309,8 @@ class SumoEnv:
         self._debug_reward_count = 0
         self.last_shift_slot = -1
         self.persona_decision_log = []
+        self.vehicle_start_times = {}
+        self.travel_times_per_slot = [[] for _ in range(self.num_time_slots)]
         return self._get_state(), {}
 
     def _get_state(self):
@@ -384,6 +386,11 @@ class SumoEnv:
             avg_toll_price = 0.0
             max_toll_price = 0.0
 
+        # Calculate average travel time per slot
+        avg_travel_times_per_slot = [
+            np.mean(times) if times else 0 for times in self.travel_times_per_slot
+        ]
+
         return {
             "total_departures": total_departures,
             "demand_variance": demand_variance,
@@ -393,6 +400,7 @@ class SumoEnv:
             "num_vehicles_shifted": self.total_vehicles_shifted,
             "avg_toll_price": avg_toll_price,
             "max_toll_price": max_toll_price,
+            "avg_travel_times_per_slot": avg_travel_times_per_slot,
             # Add vehicle flow diagnostics
             "vehicle_flow_stats": self._get_vehicle_flow_stats()
         }
@@ -400,6 +408,7 @@ class SumoEnv:
     def _calculate_reward(self):
         """
         Reward: focus on reducing peak slot flow and penalizing excessive tolls.
+        Now configurable for hyperparameter optimization.
         """
         if not self.departed_vehicles_log:
             return 0.0
@@ -408,19 +417,29 @@ class SumoEnv:
             if 0 <= slot_idx < self.num_time_slots:
                 departures_per_slot[slot_idx] += count
         total_departures = np.sum(departures_per_slot)
+
         # --- Peak reduction reward ---
-        baseline_peak = 6000  # You can set this to your baseline peak slot value
+        # Use configurable baseline peak (can be set via environment attributes)
+        baseline_peak = getattr(self, 'baseline_peak', 6000)
+        peak_reduction_weight = getattr(self, 'peak_reduction_weight', 1.0)
+
         agent_peak = np.max(departures_per_slot)
         peak_reduction = max(0, baseline_peak - agent_peak)
-        peak_reward = peak_reduction / baseline_peak  # Fractional improvement
+        peak_reward = (peak_reduction / baseline_peak) * peak_reduction_weight
+
         # --- Excessive toll penalty ---
+        toll_penalty_weight = getattr(self, 'toll_penalty_weight', 0.1)
+        excessive_toll_threshold = getattr(self, 'excessive_toll_threshold', 5.0)
+
         excessive_toll_penalty = 0.0
         for toll in self.current_toll_profile:
-            if toll > 5.0:
-                excessive_toll_penalty += (toll - 5.0) ** 2
+            if toll > excessive_toll_threshold:
+                excessive_toll_penalty += (toll - excessive_toll_threshold) ** 2
         excessive_toll_penalty = min(excessive_toll_penalty, 10.0)  # Clamp for stability
+
         # --- Final reward ---
-        final_reward = peak_reward - 0.1 * excessive_toll_penalty
+        final_reward = peak_reward - toll_penalty_weight * excessive_toll_penalty
+
         # Clamp for stability
         final_reward = float(np.clip(final_reward, -10.0, 10.0))
         return final_reward
@@ -520,9 +539,25 @@ class SumoEnv:
             current_slot_idx = int(elapsed_time / self.time_slot_duration)
 
             if step_departures > 0:
+                for veh_id in traci.simulation.getDepartedIDList():
+                    if veh_id not in self.vehicle_start_times:
+                        self.vehicle_start_times[veh_id] = self.current_sim_step
+
                 self.departed_vehicles_log.append(
                     (self.current_sim_step, step_departures, current_slot_idx)
                 )
+
+            # --- Travel Time Calculation ---
+            arrived_vehicles = traci.simulation.getArrivedIDList()
+            if arrived_vehicles:
+                for veh_id in arrived_vehicles:
+                    if veh_id in self.vehicle_start_times:
+                        start_time = self.vehicle_start_times.pop(veh_id)
+                        travel_time = self.current_sim_step - start_time
+                        # Assign travel time to the slot of departure
+                        start_slot_idx = int((start_time - self.start_time_seconds) / self.time_slot_duration)
+                        if 0 <= start_slot_idx < self.num_time_slots:
+                            self.travel_times_per_slot[start_slot_idx].append(travel_time)
 
             if 0 <= current_slot_idx < len(self.current_toll_profile):
                 # Clamp toll for revenue calculation
