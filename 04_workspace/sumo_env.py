@@ -40,6 +40,13 @@ class SumoEnv:
     """
     SUMO Environment for Multi-Objective Reinforcement Learning.
     Supports both traffic smoothing and revenue generation objectives.
+
+    Driver Personas (Updated 2025):
+    - Business/Stressed Drivers (36%): VoT €38.59/hr, threshold €4.00
+    - Pragmatic Commuters (13%): VoT €15.77/hr, threshold €2.50
+    - Price-Sensitive/Other (51%): VoT €14.33/hr, threshold €1.50
+
+    Based on TII PAG Unit 6.11 (2011 base, uprated to 2025) and NHTS 2023 data.
     """
 
     MINIMUM_TOLL_PRICE = 2.00  # Increased minimum toll
@@ -89,11 +96,11 @@ class SumoEnv:
         self.driver_flexibility_prob = float(driver_flexibility_prob)
         self.max_toll_value = float(max_toll_value)
 
+        # Updated persona parameters based on TII PAG Unit 6.11 (2025 values) and NHTS 2023 data
         self.personas = {
-            "pragmatic_driver": {"threshold": 1.73, "share": 0.4},
-            "stressed_driver": {"threshold": 3.46, "share": 0.3},
-            "price_sensitive_driver": {"threshold": 1.00, "share": 0.2},
-            "habitual_driver": {"threshold": 999, "share": 0.1},
+            "business_stressed_driver": {"threshold": 4.00, "share": 0.36, "vot": 38.59},  # 36% Work/Business trips
+            "pragmatic_commuter": {"threshold": 2.50, "share": 0.13, "vot": 15.77},        # 13% Commuting trips
+            "price_sensitive_other": {"threshold": 1.50, "share": 0.51, "vot": 14.33},     # 51% Shopping/Leisure/Other trips
         }
         # Create helper lists for efficient random sampling
         self.persona_types = list(self.personas.keys())
@@ -762,18 +769,17 @@ class SumoEnv:
         tree = ET.parse(self.emitter_file_path)
         root = tree.getroot()
         vehicle_queue = {}
+        # Updated persona parameters based on TII PAG Unit 6.11 (2025 values) and NHTS 2023 data
         persona_names = [
-            "pragmatic_paul",   # 40%
-            "stressed_sharon",  # 30%
-            "frustrated_frank", # 20%
-            "wildcard_wendy"    # 10%
+            "business_stressed_driver",  # 36% Work/Business trips - VoT €38.59/hr
+            "pragmatic_commuter",        # 13% Commuting trips - VoT €15.77/hr
+            "price_sensitive_other",     # 51% Shopping/Leisure/Other trips - VoT €14.33/hr
         ]
-        persona_shares = [0.4, 0.3, 0.2, 0.1]
+        persona_shares = [0.36, 0.13, 0.51]  # Based on NHTS 2023 Dublin trip purpose data
         persona_thresholds = {
-            "pragmatic_paul": 1.73,
-            "stressed_sharon": 3.46,
-            "frustrated_frank": 1.00,  # Highly sensitive
-            "wildcard_wendy": 999.0    # Never shifts
+            "business_stressed_driver": 4.00,  # High VoT but willing to pay for reliability
+            "pragmatic_commuter": 2.50,        # Moderate threshold for regular commuters
+            "price_sensitive_other": 1.50,     # Low threshold - very price sensitive
         }
         persona_choices = np.random.choice(persona_names, size=len(root.findall('.//vehicle')), p=persona_shares)
         for idx, v in enumerate(root.findall('.//vehicle')):
