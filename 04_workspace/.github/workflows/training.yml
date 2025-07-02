@@ -1,0 +1,36 @@
+name: M50 Traffic Model Training (GitHub-Hosted)
+
+on:
+  push:
+    branches:
+      - develop
+  workflow_dispatch:
+
+jobs:
+  train-model:
+    # --- THIS IS THE ONLY CHANGE ---
+    # We are now telling GitHub to use one of its own Linux virtual machines.
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository code
+        uses: actions/checkout@v3
+
+      # The setup-miniconda action works perfectly on GitHub's Linux runners.
+      - name: Setup Conda Environment
+        uses: conda-incubator/setup-miniconda@v2
+        with:
+          activate-environment: dissertation
+          environment-file: requirements.txt
+          python-version: 3.9
+          auto-activate-base: false
+
+      # The secret management is identical.
+      - name: Login to W&B
+        # The shell is slightly different on Linux, but 'bash -l {0}' works great.
+        shell: bash -l {0}
+        run: wandb login ${{ secrets.WANDB_API_KEY }}
+
+      - name: Run PPO Training
+        shell: bash -l {0}
+        run: python optimized_smart_training.py --ci

@@ -1167,8 +1167,25 @@ def run_quick_evaluation_with_config(
         "eval_type": eval_type,
     }
 
+import argparse
+
 def main():
     """Main function with configuration options."""
+
+    parser = argparse.ArgumentParser(description="Optimized Smart Training System")
+    parser.add_argument("--ci", action="store_true", help="Run in CI mode (Lightning Test)")
+    args = parser.parse_args()
+
+    if args.ci:
+        print("⚡ Running in CI mode (Lightning Test)")
+        optimized_training_system(
+            num_episodes=20,
+            quick_eval_frequency=3,
+            full_eval_frequency=15,
+            training_duration_hours=1.5,
+            quick_eval_type="peak_hours",
+        )
+        return
 
     print("🧠 OPTIMIZED SMART TRAINING")
     print("Choose training configuration:")
