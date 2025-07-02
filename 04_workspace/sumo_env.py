@@ -96,15 +96,32 @@ class SumoEnv:
         self.driver_flexibility_prob = float(driver_flexibility_prob)
         self.max_toll_value = float(max_toll_value)
 
-        # Updated persona parameters based on TII PAG Unit 6.11 (2025 values) and NHTS 2023 data
-        self.personas = {
-            "business_stressed_driver": {"threshold": 4.00, "share": 0.36, "vot": 38.59},  # 36% Work/Business trips
-            "pragmatic_commuter": {"threshold": 2.50, "share": 0.13, "vot": 15.77},        # 13% Commuting trips
-            "price_sensitive_other": {"threshold": 1.50, "share": 0.51, "vot": 14.33},     # 51% Shopping/Leisure/Other trips
+        # Advanced Persona Parameters (Utility-Based Model)
+        self.persona_parameters = {
+            "habitual_driver": {
+                "vot": 0,  # Value of Time (€/hour) - Insesitive to time savings
+                "schedule_delay_penalty": 1000,  # Effectively infinite penalty for shifting
+                "share": 0.10, # 10% of drivers who will not shift
+            },
+            "business_stressed_driver": {
+                "vot": 38.59,
+                "schedule_delay_penalty": 4.00, # Corresponds to old threshold
+                "share": 0.32, # Adjusted share
+            },
+            "pragmatic_commuter": {
+                "vot": 15.77,
+                "schedule_delay_penalty": 2.50,
+                "share": 0.12, # Adjusted share
+            },
+            "price_sensitive_other": {
+                "vot": 14.33,
+                "schedule_delay_penalty": 1.50,
+                "share": 0.46, # Adjusted share
+            },
         }
         # Create helper lists for efficient random sampling
-        self.persona_types = list(self.personas.keys())
-        self.persona_shares = [p["share"] for p in self.personas.values()]
+        self.persona_types = list(self.persona_parameters.keys())
+        self.persona_shares = [p["share"] for p in self.persona_parameters.values()]
 
         self.num_time_slots = 0
         if self.time_slot_duration > 0:
@@ -691,77 +708,60 @@ class SumoEnv:
             print(f"[TOLLS] Unexpected error: {e}")
             # Log but don't crash
 
+    def _calculate_utility(self, travel_time, toll, vot, schedule_penalty=0):
+        """
+        Calculates the utility of a travel choice based on the utility model.
+        U = -(Travel_Time * VoT) - Toll - Schedule_Penalty
+        """
+        # Convert VoT from €/hour to €/second
+        vot_per_second = vot / 3600
+        return -(travel_time * vot_per_second) - toll - schedule_penalty
+
     def _shift_vehicles_based_on_tolls(self, toll_values, current_slot_idx):
         """
-        Vehicles can only shift to the next slot, and only once. After that, they must depart as scheduled.
+        Decides whether vehicles should shift to the next time slot based on a utility model.
+        A vehicle will shift if the utility of shifting is greater than the utility of staying.
         """
-        if current_slot_idx == 0:
-            return
         if current_slot_idx >= self.num_time_slots - 1:
-            print(f"[SHIFT] Slot {current_slot_idx}: Final slot - no shifting allowed to prevent vehicle loss")
+            # Final slot, no shifting possible
             return
+
         current_toll = toll_values[current_slot_idx]
-        previous_toll = toll_values[current_slot_idx - 1]
-        toll_increase = current_toll - previous_toll
-        if toll_increase <= 0.1:
-            return
-        episode_end_time = self.start_time_seconds + self.sim_max_steps
-        slot_start = self.start_time_seconds + (current_slot_idx * self.time_slot_duration)
-        slot_end = slot_start + self.time_slot_duration
-        max_allowed_depart = episode_end_time - 60
-        safe_new_depart = min(slot_end, max_allowed_depart)
-        if safe_new_depart <= slot_start:
-            print(f"[SHIFT] Slot {current_slot_idx}: Cannot shift - would exceed episode bounds")
-            return
-        num_eligible = 0
+        next_slot_toll = toll_values[current_slot_idx + 1]
+
+        # Estimate travel times for current and next slots
+        # (Using average of past observations, or a default if none)
+        current_travel_time = np.mean(self.travel_times_per_slot[current_slot_idx]) if self.travel_times_per_slot[current_slot_idx] else 300
+        next_travel_time = np.mean(self.travel_times_per_slot[current_slot_idx + 1]) if self.travel_times_per_slot[current_slot_idx + 1] else 300
+
+        slot_start_time = self.start_time_seconds + (current_slot_idx * self.time_slot_duration)
+        slot_end_time = slot_start_time + self.time_slot_duration
+
         num_shifted = 0
-        vehicles_lost_check = 0
-        prob_scale = 2.0
         for veh_id in list(self.vehicles_to_emit):
             v = self.vehicle_queue[veh_id]
-            depart = v['depart']
-            persona = v['persona']
-            decision_threshold = v['threshold']
-            # Only consider vehicles scheduled for this slot and not already shifted
-            if slot_start <= depart < slot_end and not v['has_shifted']:
-                should_shift = False
-                if toll_increase > decision_threshold:
-                    excess = toll_increase - decision_threshold
-                    shift_prob = min(1.0, max(0.0, excess / prob_scale))
-                    if np.random.rand() < shift_prob:
-                        new_depart = safe_new_depart
-                        if new_depart >= episode_end_time:
-                            vehicles_lost_check += 1
-                            print(f"[SHIFT] WARNING: Vehicle {veh_id} would be lost (depart={new_depart} >= end={episode_end_time})")
-                            continue
-                        v['depart'] = new_depart
-                        v['has_shifted'] = True  # Only allow one shift
-                        num_shifted += 1
-                        should_shift = True
+            # Consider vehicles scheduled for the current slot that haven't shifted yet
+            if slot_start_time <= v['depart'] < slot_end_time and not v['has_shifted']:
+                persona_params = self.persona_parameters[v['persona']]
+                vot = persona_params['vot']
+                schedule_penalty = persona_params['schedule_delay_penalty']
 
-                self.persona_decision_log.append({
-                    'vehicle_id': veh_id,
-                    'persona': persona,
-                    'shifted': should_shift,
-                    'slot_idx': current_slot_idx,
-                    'toll_before': previous_toll,
-                    'toll_after': current_toll,
-                    'decision_threshold': decision_threshold,
-                    'toll_increase': toll_increase
-                })
-                num_eligible += 1
+                # Calculate utility of not shifting (staying in the current slot)
+                utility_stay = self._calculate_utility(current_travel_time, current_toll, vot)
+
+                # Calculate utility of shifting to the next slot
+                utility_shift = self._calculate_utility(next_travel_time, next_slot_toll, vot, schedule_penalty)
+
+                if utility_shift > utility_stay:
+                    # Shift the vehicle to the next time slot
+                    v['depart'] += self.time_slot_duration
+                    v['has_shifted'] = True
+                    num_shifted += 1
 
         if num_shifted > 0:
-            self.needs_resort = True
-
-        if num_eligible > 0:
-            shift_rate = (num_shifted / num_eligible) * 100
-            print(f"[SHIFT] Slot {current_slot_idx}: {num_eligible} eligible, {num_shifted} shifted ({shift_rate:.1f}%), {vehicles_lost_check} prevented from loss")
             self.total_vehicles_shifted += num_shifted
-            if vehicles_lost_check > 0:
-                print(f"[SHIFT] ✅ SAFETY: Prevented {vehicles_lost_check} vehicles from being lost beyond episode end")
-        else:
-            print(f"[SHIFT] Slot {current_slot_idx}: No eligible vehicles for shifting")
+            self.needs_resort = True # The queue must be re-sorted
+            print(f"[SHIFT] Slot {current_slot_idx}: Shifted {num_shifted} vehicles based on utility.")
 
     def _parse_emitter_file(self):
         """Parse the emitter XML file and build the vehicle queue. Assign persona ONCE per vehicle."""
@@ -769,19 +769,7 @@ class SumoEnv:
         tree = ET.parse(self.emitter_file_path)
         root = tree.getroot()
         vehicle_queue = {}
-        # Updated persona parameters based on TII PAG Unit 6.11 (2025 values) and NHTS 2023 data
-        persona_names = [
-            "business_stressed_driver",  # 36% Work/Business trips - VoT €38.59/hr
-            "pragmatic_commuter",        # 13% Commuting trips - VoT €15.77/hr
-            "price_sensitive_other",     # 51% Shopping/Leisure/Other trips - VoT €14.33/hr
-        ]
-        persona_shares = [0.36, 0.13, 0.51]  # Based on NHTS 2023 Dublin trip purpose data
-        persona_thresholds = {
-            "business_stressed_driver": 4.00,  # High VoT but willing to pay for reliability
-            "pragmatic_commuter": 2.50,        # Moderate threshold for regular commuters
-            "price_sensitive_other": 1.50,     # Low threshold - very price sensitive
-        }
-        persona_choices = np.random.choice(persona_names, size=len(root.findall('.//vehicle')), p=persona_shares)
+        persona_choices = np.random.choice(self.persona_types, size=len(root.findall('.//vehicle')), p=self.persona_shares)
         for idx, v in enumerate(root.findall('.//vehicle')):
             veh_id = v.attrib['id']
             depart = float(v.attrib['depart'])
@@ -801,7 +789,6 @@ class SumoEnv:
                 'departSpeed': departSpeed,
                 'arrivalPos': arrivalPos,
                 'persona': persona,
-                'threshold': persona_thresholds[persona],
                 'has_shifted': False,  # Only allow one shift
             }
         self.vehicle_queue = vehicle_queue
