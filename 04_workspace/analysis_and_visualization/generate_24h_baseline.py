@@ -109,6 +109,11 @@ def run_24h_simulation(workspace_path, output_file="tripinfo_full_24h.out.xml", 
     if not os.path.exists(sumo_cfg):
         raise FileNotFoundError(f"SUMO config not found: {sumo_cfg}")
 
+    # Ensure the output directory exists
+    output_dir = os.path.dirname(output_path)
+    os.makedirs(output_dir, exist_ok=True)
+    print(f"   ✅ Ensured output directory exists: {output_dir}")
+
     # Check if we need to resume
     if start_time > 0:
         print(f"🔄 Resuming 24-hour SUMO simulation from {start_time} seconds...")
