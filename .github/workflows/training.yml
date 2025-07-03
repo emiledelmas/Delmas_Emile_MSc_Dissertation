@@ -18,6 +18,11 @@ jobs:
         uses: actions/checkout@v3
 
       # The setup-miniconda action works perfectly on GitHub's Linux runners.
+      - name: Install SUMO
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sumo sumo-tools
+
       - name: Setup Conda Environment
         uses: conda-incubator/setup-miniconda@v2
         with:
@@ -35,4 +40,7 @@ jobs:
       - name: Run PPO Training
         working-directory: ./04_workspace
         shell: bash -l {0}
-        run: python optimized_smart_training.py --ci
+        run: |
+          export SUMO_HOME=/usr/share/sumo
+          export PYTHONPATH=$PYTHONPATH:$SUMO_HOME/tools
+          python optimized_smart_training.py --ci
