@@ -31,6 +31,13 @@ jobs:
           python-version: 3.9
           auto-activate-base: false
 
+      - name: Install Gymnasium Video Dependencies
+        shell: bash -l {0}
+        run: |
+          pip install --upgrade pip
+          pip install gymnasium[video]
+          pip install moviepy
+
       # The secret management is identical.
       - name: Login to W&B
         # The shell is slightly different on Linux, but 'bash -l {0}' works great.
