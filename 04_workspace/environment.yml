@@ -1,11 +1,8 @@
 name: dissertation
 channels:
-  - pytorch
   - defaults
 dependencies:
   - python=3.9
-  - pytorch
-  - cpuonly
   - numpy
   - matplotlib
   - tqdm
@@ -13,3 +10,4 @@ dependencies:
   - pip:
     - wandb
     - gymnasium
+    - torch --index-url https://download.pytorch.org/whl/cpu
