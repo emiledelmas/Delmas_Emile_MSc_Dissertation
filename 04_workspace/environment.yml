@@ -7,8 +7,9 @@ dependencies:
   - matplotlib
   - tqdm
   - scipy
+  - ffmpeg
   - pip
   - pip:
     - wandb
-    - gymnasium
+    - gymnasium[video]
     - torch --index-url https://download.pytorch.org/whl/cpu
