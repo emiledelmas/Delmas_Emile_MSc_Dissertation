@@ -2,9 +2,8 @@ name: M50 Traffic Model Training (GitHub-Hosted)
 
 on:
   push:
-    branches:
-      - '*'
-      - '!main'
+    branches-ignore:
+      - 'main'
   workflow_dispatch:
 
 jobs:
