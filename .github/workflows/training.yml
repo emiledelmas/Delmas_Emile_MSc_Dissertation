@@ -43,7 +43,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release download workspace -p "workspace.zip" -R "${{ github.repository }}"
-          unzip -o workspace.zip
+          unzip -o workspace.zip -d 04_workspace/ITS/workspace
 
       - name: Run Fast CI Training (All Branches)
         if: github.ref != 'refs/heads/develop'
