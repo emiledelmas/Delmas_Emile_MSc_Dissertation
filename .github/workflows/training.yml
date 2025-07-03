@@ -51,6 +51,11 @@ jobs:
         shell: bash -l {0}
         run: wandb login ${{ secrets.WANDB_API_KEY }}
 
+      - name: Download and Unzip Workspace
+        run: |
+          curl -L -o workspace.zip "${{ vars.WORKSPACE_ZIP_URL }}"
+          unzip workspace.zip -d 04_workspace/ITS/
+
       - name: Generate Baseline Data
         working-directory: ./04_workspace
         shell: bash -l {0}
