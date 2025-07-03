@@ -63,13 +63,12 @@ jobs:
           echo "Listing contents of 04_workspace/ITS/workspace:"
           ls -R 04_workspace/ITS/workspace
 
-      - name: Generate Baseline Data
-        working-directory: ./04_workspace
-        shell: bash -l {0}
+      - name: Download Pre-generated Baseline
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          conda activate dissertation
-          mkdir -p cached_baselines
-          python analysis_and_visualization/generate_24h_baseline.py --run-simulation --output cached_baselines/baseline_24h_merged.json --force-restart
+          mkdir -p 04_workspace/cached_baselines
+          gh release download baseline -p "baseline_24h_merged.json" -R "${{ github.repository }}" --dir 04_workspace/cached_baselines
 
       - name: Run PPO Training
         working-directory: ./04_workspace
