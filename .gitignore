@@ -80,7 +80,6 @@ M50_emitters.emi.xml
 wandb/
 
 # Large data files
-*.json
 !requirements.json
 !package.json
 

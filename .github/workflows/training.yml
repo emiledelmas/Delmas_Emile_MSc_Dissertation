@@ -58,17 +58,14 @@ jobs:
           gh release download workspace -p "workspace.zip" -R "${{ github.repository }}"
           unzip -o workspace.zip -d 04_workspace/ITS/workspace
 
-      - name: Debug Workspace Contents
+      - name: Verify Baseline File
         run: |
-          echo "Listing contents of 04_workspace/ITS/workspace:"
-          ls -R 04_workspace/ITS/workspace
-
-      - name: Download Pre-generated Baseline
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          mkdir -p 04_workspace/cached_baselines
-          gh release download baseline -p "baseline_24h_merged.json" -R "${{ github.repository }}" --dir 04_workspace/cached_baselines
+          if [ -f 04_workspace/cached_baselines/baseline_24h_merged.json ]; then
+            echo "Baseline file found."
+          else
+            echo "Baseline file not found!"
+            exit 1
+          fi
 
       - name: Run PPO Training
         working-directory: ./04_workspace

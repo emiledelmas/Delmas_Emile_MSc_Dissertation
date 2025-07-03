@@ -1,0 +1,36 @@
+{
+  "performance_metric": "best_quick_score",
+  "performance_value": 1.8273,
+  "run_name": "resilient-sweep-14",
+  "run_id": "80eik1zu",
+  "ppo_params": {
+    "actor_lr": 0.001,
+    "critic_lr": 0.003,
+    "gamma": 0.95,
+    "lamb": 0.95,
+    "eps_clip": 0.3,
+    "K_epochs": 2,
+    "num_cells": 128,
+    "layer_num": 4,
+    "memory_size": 3000,
+    "minibatch_size": 128,
+    "c1": 1.0,
+    "c2": 0.01,
+    "max_grad_norm": 1.0,
+    "kl_threshold": 0.05,
+    "early_stop": false
+  },
+  "env_params": {
+    "minimum_toll_price": 3.0,
+    "max_toll_change": 2.0,
+    "peak_reduction_weight": 2.0,
+    "toll_penalty_weight": 0.05,
+    "baseline_peak": 7000.0,
+    "training_duration_hours": 1.0
+  },
+  "performance": {
+    "best_score": 1.8273,
+    "runtime_minutes": 8.973172334829966,
+    "episodes_completed": 11
+  }
+}
