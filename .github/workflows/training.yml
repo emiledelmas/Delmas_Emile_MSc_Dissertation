@@ -1,0 +1,72 @@
+name: M50 Traffic Model Training (GitHub-Hosted)
+
+on:
+  push:
+    branches-ignore:
+      - 'main'
+  workflow_dispatch:
+
+jobs:
+  train-model:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository code
+        uses: actions/checkout@v3
+
+      - name: Install SUMO
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sumo sumo-tools
+
+      - name: Setup Conda Environment
+        uses: conda-incubator/setup-miniconda@v2
+        with:
+          activate-environment: dissertation
+          environment-file: 04_workspace/environment.yml
+          python-version: 3.9
+          auto-activate-base: false
+
+      - name: Install Gymnasium Video Dependencies
+        shell: bash -l {0}
+        run: |
+          conda activate dissertation
+          pip install --upgrade pip
+          pip install gymnasium[video] moviepy imageio-ffmpeg
+
+      - name: Login to W&B
+        shell: bash -l {0}
+        run: wandb login ${{ secrets.WANDB_API_KEY }}
+
+      - name: Download and Unzip Workspace
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download workspace -p "workspace.zip" -R "${{ github.repository }}"
+          unzip -o workspace.zip -d 04_workspace/ITS/workspace
+
+      - name: Run Fast CI Training (All Branches)
+        if: github.ref != 'refs/heads/develop'
+        working-directory: ./04_workspace
+        shell: bash -l {0}
+        run: |
+          export SUMO_HOME=/usr/share/sumo
+          export PYTHONPATH=$PYTHONPATH:$SUMO_HOME/tools
+          python optimized_smart_training.py --ci
+
+      - name: Run Full Training and Evaluation (Develop Branch)
+        if: github.ref == 'refs/heads/develop'
+        working-directory: ./04_workspace
+        shell: bash -l {0}
+        run: |
+          export SUMO_HOME=/usr/share/sumo
+          export PYTHONPATH=$PYTHONPATH:$SUMO_HOME/tools
+          
+          # Run full training
+          python optimized_smart_training.py
+          
+          # Get the run ID from the latest run
+          export WANDB_RUN_ID=$(python -c "import wandb; api = wandb.Api(); print(api.runs(path='${{ secrets.WANDB_PROJECT }}', order='-created_at')[0].id)")
+          
+          # Run 24h analysis and link to the same run
+          python comprehensive_24h_analysis.py --wandb_run_id $WANDB_RUN_ID

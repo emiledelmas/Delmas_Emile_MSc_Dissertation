@@ -8,7 +8,7 @@ import torch.nn.functional as F
 import wandb
 from tqdm.notebook import tnrange
 from gymnasium.spaces import Box, Discrete
-from gymnasium.wrappers.record_video import RecordVideo
+from gymnasium.wrappers import RecordVideo
 import os
 import torch.nn as nn
 

@@ -1,0 +1,93 @@
+{
+  "description": "Enhanced Traffic Management Training Configuration",
+  "timestamp": "2025-06-06T16:57:25.775507",
+  "time_structure": {
+    "time_slot_duration": 1800,
+    "episode_duration": 7200,
+    "num_time_slots": 4,
+    "explanation": "Longer slots reduce gaming, longer episodes capture more realistic patterns"
+  },
+  "training_strategy": {
+    "peak_periods": [
+      {
+        "start": "07:00",
+        "end": "10:00",
+        "type": "morning_rush"
+      },
+      {
+        "start": "16:00",
+        "end": "19:00",
+        "type": "evening_rush"
+      },
+      {
+        "start": "12:00",
+        "end": "14:00",
+        "type": "lunch_peak"
+      }
+    ],
+    "off_peak_periods": [
+      {
+        "start": "10:00",
+        "end": "12:00",
+        "type": "mid_morning"
+      },
+      {
+        "start": "14:00",
+        "end": "16:00",
+        "type": "afternoon"
+      },
+      {
+        "start": "19:00",
+        "end": "22:00",
+        "type": "evening"
+      },
+      {
+        "start": "22:00",
+        "end": "24:00",
+        "type": "night"
+      }
+    ],
+    "peak_episode_ratio": 0.7,
+    "explanation": "Train 70% on peak periods, 30% on off-peak for balanced learning"
+  },
+  "reward_structure": {
+    "congestion_reduction_weight": 1.0,
+    "revenue_constraint_weight": 0.5,
+    "realism_penalty_weight": 0.3,
+    "min_revenue_ratio": 0.7,
+    "max_toll_variance_penalty": 0.2,
+    "explanation": "Balanced reward prevents gaming while promoting realistic policies"
+  },
+  "driver_behavior": {
+    "flexibility_probability": 0.3,
+    "max_shift_distance": 1,
+    "shift_cost_sensitivity": 2.0,
+    "explanation": "More realistic constraints prevent circular shifting"
+  },
+  "environment": {
+    "max_toll_value": 8.0,
+    "baseline_revenue_per_vehicle": 1.0,
+    "sumo_gui": false,
+    "explanation": "Reasonable bounds and reference values"
+  },
+  "current_vs_enhanced": {
+    "current": {
+      "time_slot_duration": 300,
+      "episode_duration": 1800,
+      "num_time_slots": 6,
+      "training_time": "Only early hours",
+      "reward": "Only variance reduction",
+      "revenue_gaming": "Possible (agents set tolls to 0)",
+      "realism": "Circular shifts allowed"
+    },
+    "enhanced": {
+      "time_slot_duration": 1800,
+      "episode_duration": 7200,
+      "num_time_slots": 4,
+      "training_time": "Peak + off-peak periods",
+      "reward": "Variance + revenue + realism constraints",
+      "revenue_gaming": "Prevented by minimum revenue constraint",
+      "realism": "Adjacent-only shifts, toll variance penalties"
+    }
+  }
+}
