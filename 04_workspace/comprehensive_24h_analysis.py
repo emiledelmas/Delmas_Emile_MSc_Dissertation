@@ -287,8 +287,19 @@ def run_full_agent_evaluation(model_path: str) -> Tuple[np.ndarray, Dict, np.nda
     return agent_departures, episode_info, pricing_by_slot, agent_revenue_per_slot, avg_agent_toll, travel_time_data, agent_toll_profile, env.persona_decision_log, agent_travel_times
 
 
+import wandb
+import argparse
+
 def main():
     """Main function to run comprehensive 24-hour analysis."""
+    parser = argparse.ArgumentParser(description="Run 24-hour comprehensive analysis.")
+    parser.add_argument("--wandb_run_id", type=str, help="W&B run ID to resume")
+    args = parser.parse_args()
+
+    if args.wandb_run_id:
+        wandb.init(id=args.wandb_run_id, resume="must", project="optimized-rl-traffic-training")
+        print(f"Resuming W&B run: {args.wandb_run_id}")
+
     print("🔍 RUNNING 24-HOUR SIMULATION: BASELINE vs AGENT")
     print("=" * 60)
 
@@ -302,8 +313,13 @@ def main():
     # Find and load the best trained model
     try:
         model_path = find_best_model()
+        if args.wandb_run_id:
+            wandb.config.update({"best_model_used": model_path})
     except FileNotFoundError as e:
         print(f"❌ Error: {e}")
+        if args.wandb_run_id:
+            wandb.log({"error": str(e)})
+            wandb.finish()
         return
 
     # Run full agent evaluation
@@ -334,6 +350,16 @@ def main():
         persona_output_file = f"generated_outputs/persona_decision_log_{timestamp}.csv"
         persona_df.to_csv(persona_output_file, index=False)
         print(f"💾 Persona decision log saved to {persona_output_file}")
+
+    if args.wandb_run_id:
+        # Log artifacts to W&B
+        artifact = wandb.Artifact('24h_evaluation', type='evaluation_results')
+        artifact.add_file(output_file)
+        if persona_decision_log:
+            artifact.add_file(persona_output_file)
+        wandb.log_artifact(artifact)
+        print("Logged evaluation results to W&B.")
+        wandb.finish()
 
 
 if __name__ == "__main__":
