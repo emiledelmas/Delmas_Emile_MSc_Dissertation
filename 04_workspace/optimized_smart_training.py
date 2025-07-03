@@ -1173,30 +1173,54 @@ def main():
     """Main function with configuration options."""
 
     parser = argparse.ArgumentParser(description="Optimized Smart Training System")
-    parser.add_argument("--ci", action="store_true", help="Run in CI mode (Lightning Test)")
+    parser.add_argument(
+        "--choice",
+        type=str,
+        default=None,
+        help="Training configuration choice (1-6).",
+    )
+    parser.add_argument(
+        "--ci",
+        action="store_true",
+        help="Run in CI mode (equivalent to --choice 1).",
+    )
     args = parser.parse_args()
 
+    is_interactive = os.isatty(0)
+    choice = args.choice
+
     if args.ci:
-        print("⚡ Running in CI mode (Lightning Test)")
-        optimized_training_system(
-            num_episodes=20,
-            quick_eval_frequency=3,
-            full_eval_frequency=15,
-            training_duration_hours=1.5,
-            quick_eval_type="peak_hours",
-        )
-        return
+        choice = "1"
+    elif choice is None:
+        if is_interactive:
+            # Default to '2' in interactive mode if no choice is given
+            choice = "2"
+        else:
+            # Default to '1' in non-interactive (non-CI) mode
+            choice = "1"
+
+    if choice not in ["1", "2", "3", "4", "5", "6"]:
+        print(f"Invalid choice '{choice}'. Defaulting to 2 (Quick Training).")
+        choice = "2"
+
+    if not is_interactive and choice in ["5", "6"]:
+        print(f"Choice '{choice}' requires interaction, which is not available in this environment.")
+        print("Defaulting to Lightning Test (1).")
+        choice = "1"
 
     print("🧠 OPTIMIZED SMART TRAINING")
-    print("Choose training configuration:")
-    print("1. Lightning Test (20 episodes, quick eval every 3, full eval every 15)")
-    print("2. Quick Training (50 episodes, quick eval every 5, full eval every 20)")
-    print("3. Standard Training (100 episodes, quick eval every 5, full eval every 25)")
-    print("4. Extended Training (200 episodes, quick eval every 10, full eval every 50)")
-    print("5. Custom")
-    print("6. Hyperparameter Sweep (PPO & Reward optimization, quick eval only)")
 
-    choice = input("\nEnter choice (1-6): ").strip()
+    if is_interactive and args.choice is None and not args.ci:
+        print("Choose training configuration:")
+        print("1. Lightning Test (20 episodes, quick eval every 3, full eval every 15)")
+        print("2. Quick Training (50 episodes, quick eval every 5, full eval every 20)")
+        print("3. Standard Training (100 episodes, quick eval every 5, full eval every 25)")
+        print("4. Extended Training (200 episodes, quick eval every 10, full eval every 50)")
+        print("5. Custom")
+        print("6. Hyperparameter Sweep (PPO & Reward optimization, quick eval only)")
+        user_input = input(f"\nEnter choice (1-6) [default: {choice}]: ").strip()
+        if user_input:
+            choice = user_input
 
     if choice == "1":
         print("⚡ Lightning Test Configuration")
@@ -1239,10 +1263,8 @@ def main():
         num_episodes = int(input("Number of episodes: "))
         quick_freq = int(input("Quick eval frequency: "))
         full_freq = int(input("Full eval frequency: "))
-
         print("Quick eval types: peak_hours (6h), daily_sample (12h), short_day (12h)")
         eval_type = input("Quick eval type: ").strip() or "peak_hours"
-
         optimized_training_system(
             num_episodes=num_episodes,
             quick_eval_frequency=quick_freq,
@@ -1258,10 +1280,7 @@ def main():
         else:
             print("Sweep cancelled.")
     else:
-        print("Invalid choice, using Lightning Test")
-        optimized_training_system(
-            num_episodes=20, quick_eval_frequency=3, full_eval_frequency=15
-        )
+        print(f"Invalid choice '{choice}', exiting.")
 
 
 if __name__ == "__main__":

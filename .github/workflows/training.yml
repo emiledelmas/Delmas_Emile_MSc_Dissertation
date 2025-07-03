@@ -52,7 +52,7 @@ jobs:
         run: |
           export SUMO_HOME=/usr/share/sumo
           export PYTHONPATH=$PYTHONPATH:$SUMO_HOME/tools
-          python optimized_smart_training.py --ci
+          python optimized_smart_training.py --choice 1
 
       - name: Run Full Training and Evaluation (Develop Branch)
         if: github.ref == 'refs/heads/develop'
@@ -63,7 +63,7 @@ jobs:
           export PYTHONPATH=$PYTHONPATH:$SUMO_HOME/tools
           
           # Run full training
-          python optimized_smart_training.py
+          python optimized_smart_training.py --choice 2
           
           # Get the run ID from the latest run
           export WANDB_RUN_ID=$(python -c "import wandb; api = wandb.Api(); print(api.runs(path='${{ secrets.WANDB_PROJECT }}', order='-created_at')[0].id)")
