@@ -34,9 +34,16 @@ jobs:
       - name: Install Gymnasium Video Dependencies
         shell: bash -l {0}
         run: |
+          conda activate dissertation
           pip install --upgrade pip
           pip install gymnasium[video]
           pip install moviepy
+
+      - name: Debug Gymnasium Installation
+        shell: bash -l {0}
+        run: |
+          conda activate dissertation
+          python -c "import gymnasium; print(gymnasium.__file__)"
 
       # The secret management is identical.
       - name: Login to W&B
