@@ -22,7 +22,7 @@ jobs:
         uses: conda-incubator/setup-miniconda@v2
         with:
           activate-environment: dissertation
-          environment-file: requirements.txt
+          environment-file: 04_workspace/requirements.txt
           python-version: 3.9
           auto-activate-base: false
 
@@ -33,5 +33,6 @@ jobs:
         run: wandb login ${{ secrets.WANDB_API_KEY }}
 
       - name: Run PPO Training
+        working-directory: ./04_workspace
         shell: bash -l {0}
         run: python optimized_smart_training.py --ci
