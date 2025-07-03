@@ -51,6 +51,14 @@ jobs:
         shell: bash -l {0}
         run: wandb login ${{ secrets.WANDB_API_KEY }}
 
+      - name: Generate Baseline Data
+        working-directory: ./04_workspace
+        shell: bash -l {0}
+        run: |
+          conda activate dissertation
+          mkdir -p cached_baselines
+          python analysis_and_visualization/generate_24h_baseline.py --run-simulation --output cached_baselines/baseline_24h_merged.json --force-restart
+
       - name: Run PPO Training
         working-directory: ./04_workspace
         shell: bash -l {0}
