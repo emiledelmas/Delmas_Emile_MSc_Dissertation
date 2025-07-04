@@ -69,4 +69,4 @@ jobs:
           export WANDB_RUN_ID=$(python -c "import wandb; api = wandb.Api(); print(api.runs(path='${{ secrets.WANDB_PROJECT }}', order='-created_at')[0].id)")
           
           # Run 24h analysis and link to the same run
-          python comprehensive_24h_analysis.py --wandb_run_id $WANDB_RUN_ID
+          python comprehensive_24h_analysis.py --wandb_run_id $WANDB_RUN_ID --wandb_project ${{ secrets.WANDB_PROJECT }}

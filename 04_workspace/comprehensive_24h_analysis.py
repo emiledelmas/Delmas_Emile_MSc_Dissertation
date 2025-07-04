@@ -294,10 +294,11 @@ def main():
     """Main function to run comprehensive 24-hour analysis."""
     parser = argparse.ArgumentParser(description="Run 24-hour comprehensive analysis.")
     parser.add_argument("--wandb_run_id", type=str, help="W&B run ID to resume")
+    parser.add_argument("--wandb_project", type=str, default="optimized-rl-traffic-training", help="W&B project name")
     args = parser.parse_args()
 
     if args.wandb_run_id:
-        wandb.init(id=args.wandb_run_id, resume="must", project="optimized-rl-traffic-training")
+        wandb.init(id=args.wandb_run_id, resume="must", project=args.wandb_project)
         print(f"Resuming W&B run: {args.wandb_run_id}")
 
     print("🔍 RUNNING 24-HOUR SIMULATION: BASELINE vs AGENT")
