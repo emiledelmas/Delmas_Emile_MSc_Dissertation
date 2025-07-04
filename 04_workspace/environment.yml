@@ -9,6 +9,8 @@ dependencies:
   - scipy
   - ffmpeg
   - pip
+  - pandas
+  - seaborn
   - pip:
     - wandb
     - gymnasium[video]
