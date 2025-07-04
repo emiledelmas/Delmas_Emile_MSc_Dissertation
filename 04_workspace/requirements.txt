@@ -4,3 +4,5 @@ torch
 wandb
 tqdm
 gymnasium
+pandas
+seaborn

@@ -359,8 +359,21 @@ def create_persona_shift_analysis_plots(persona_decision_log_file: str, output_f
     print(f"   ✅ Persona shift analysis plot saved: {output_file}")
 
 
+import wandb
+import argparse
+
 def main():
     """Main function to run comprehensive 24-hour analysis."""
+    parser = argparse.ArgumentParser(description="Generate and upload analysis plots to W&B.")
+    parser.add_argument("--wandb_run_id", type=str, help="W&B run ID to upload artifacts to.")
+    parser.add_argument("--wandb_project", type=str, help="W&B project name.")
+    args = parser.parse_args()
+
+    # Initialize W&B if run_id is provided
+    if args.wandb_run_id and args.wandb_project:
+        wandb.init(id=args.wandb_run_id, project=args.wandb_project, resume="must")
+        print(f"🚀 Resumed W&B run {args.wandb_run_id} in project {args.wandb_project}")
+
     print("📊 PLOTTING ANALYSIS FROM SIMULATION DATA")
     print("=" * 60)
 
@@ -369,6 +382,8 @@ def main():
     simulation_files = [f for f in os.listdir(results_dir) if f.startswith("simulation_results")]
     if not simulation_files:
         print(f"❌ Error: No simulation results file found in {results_dir}")
+        if args.wandb_run_id:
+            wandb.finish()
         return
     latest_simulation_file = max(simulation_files, key=lambda f: os.path.getmtime(os.path.join(results_dir, f)))
     simulation_file_path = os.path.join(results_dir, latest_simulation_file)
@@ -415,6 +430,22 @@ def main():
         persona_log_file_path = os.path.join(results_dir, latest_persona_log_file)
         persona_plot_output_file = f"generated_outputs/persona_shift_analysis_{timestamp}.png"
         create_persona_shift_analysis_plots(persona_log_file_path, persona_plot_output_file)
+        if args.wandb_run_id:
+            wandb.log({
+                "Comprehensive Analysis": wandb.Image(output_file),
+                "Travel Time Comparison": wandb.Image(travel_time_output_file),
+                "Persona Shift Analysis": wandb.Image(persona_plot_output_file)
+            })
+            print("✅ Logged all plots to W&B.")
+    elif args.wandb_run_id:
+        wandb.log({
+            "Comprehensive Analysis": wandb.Image(output_file),
+            "Travel Time Comparison": wandb.Image(travel_time_output_file)
+        })
+        print("✅ Logged main plots to W&B. Persona log not found.")
+
+    if args.wandb_run_id:
+        wandb.finish()
 
     print(f"\n🎉 Analysis complete!")
 
