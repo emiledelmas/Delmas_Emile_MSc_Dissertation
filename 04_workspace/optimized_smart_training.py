@@ -26,6 +26,7 @@ from tqdm import tqdm
 # Import components
 from sumo_env import SumoEnv
 from ppo_components.ppo_agent import PPO
+from plot_analysis import create_comprehensive_analysis_plot, create_travel_time_comparison_plot
 
 # Hyperparameter sweep configuration for PPO and reward optimization
 sweep_configuration = {
@@ -448,18 +449,30 @@ def run_quick_evaluation(
 def run_full_evaluation(
     agent: PPO, baseline_data: Dict, baseline_departures: np.ndarray, episode_num: int
 ) -> Dict:
-    """Run FULL 24-hour evaluation (use only for best models)."""
+    """Run FULL 24-hour evaluation, calculate a comprehensive score, and generate plots."""
 
     print(f"🌅 Running FULL 24-hour evaluation (Episode {episode_num})...")
-
-    eval_env = create_full_evaluation_environment(episode_num)
     start_time = time.time()
 
-    # Run evaluation episode
-    obs, _ = eval_env.reset()
+    # --- Run Baseline Simulation to get Travel Times ---
+    print("   🚗 Running baseline simulation for travel time comparison...")
+    baseline_env = create_full_evaluation_environment(episode_num)
+    obs, _ = baseline_env.reset()
+    done = False
+    while not done:
+        _, _, terminated, truncated, _ = baseline_env.step(np.array([0])) # No pricing action
+        done = terminated or truncated
+    baseline_info = baseline_env.get_episode_info()
+    baseline_travel_times = np.array(baseline_info.get("avg_travel_times_per_slot", []))
+    baseline_env.close()
+    print("   ✅ Baseline simulation complete.")
+
+    # --- Run Agent Simulation ---
+    print("   🤖 Running agent simulation...")
+    agent_env = create_full_evaluation_environment(episode_num)
+    obs, _ = agent_env.reset()
     total_reward = 0.0
     done = False
-
     agent.actor_critic.eval()
 
     while not done:
@@ -467,83 +480,94 @@ def run_full_evaluation(
             obs_tensor = torch.FloatTensor(obs).unsqueeze(0)
             action_tensor, _, _ = agent.actor_critic.act(obs_tensor)
             action = action_tensor.cpu().numpy().flatten()
-
-        next_obs, reward, terminated, truncated, info = eval_env.step(action)
+        next_obs, reward, terminated, truncated, info = agent_env.step(action)
         done = terminated or truncated
-
-        # Handle environment errors gracefully
-        if "error" in info:
-            print(f"   ⚠️ Full evaluation error: {info['error']}")
-            eval_env.close()
-            agent.actor_critic.train()
-            return {
-                "agent_departures": np.zeros(96).tolist(),
-                "total_departures": 0,
-                "evaluation_time": time.time() - start_time,
-                "total_reward": -1000,  # Penalty for failed evaluation
-                "plot_file": None,
-                "variance_improvement_pct": -100,
-                "peak_reduction_pct": -100,
-                "std_improvement_pct": -100,
-                "cv_improvement_pct": -100,
-                "baseline_variance": 0,
-                "agent_variance": 0,
-                "baseline_peak": 0,
-                "agent_peak": 0,
-                "error": info["error"],
-            }
-
         total_reward += reward
         obs = next_obs
-
+    
     agent.actor_critic.train()
-
     eval_time = time.time() - start_time
 
-    # Extract results
-    episode_info = eval_env.get_episode_info()
-    agent_departures = np.zeros(96)  # 24 hours in 15-min slots
-
-    # Extract departure data
-    if hasattr(eval_env, "departed_vehicles_log") and eval_env.departed_vehicles_log:
-        for time_sec, departures, slot_idx in eval_env.departed_vehicles_log:
+    # Extract agent results
+    agent_info = agent_env.get_episode_info()
+    agent_departures = np.zeros(96)
+    if hasattr(agent_env, "departed_vehicles_log") and agent_env.departed_vehicles_log:
+        for _, departures, slot_idx in agent_env.departed_vehicles_log:
             if 0 <= slot_idx < 96:
                 agent_departures[slot_idx] += departures
+    agent_travel_times = np.array(agent_info.get("avg_travel_times_per_slot", []))
+    agent_revenue_per_slot = np.array(agent_info.get("revenue_per_slot", np.zeros(96)))
+    agent_toll_profile = np.array(agent_info.get("toll_profile", np.zeros(96)))
+    agent_env.close()
 
-    # Calculate improvements
-    improvements = calculate_improvements(baseline_departures, agent_departures)
-
-    # Create comparison plot (simplified)
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    plot_file = f"generated_outputs/evaluation_plots/full_eval_episode_{episode_num}_{timestamp}.png"
-    create_simple_plot(
-        baseline_data, agent_departures, improvements, plot_file, episode_num
+    # --- Calculate Improvements and Final Score ---
+    improvements = calculate_improvements(
+        baseline_departures, agent_departures, baseline_travel_times, agent_travel_times
     )
 
-    eval_env.close()
+    # Define weights for the final score
+    w_peak = 0.4
+    w_variance = 0.4
+    w_travel_time = 0.2 # Penalty should have a smaller weight
+
+    # The new "true" score for saving the best model
+    full_eval_score = (
+        (w_peak * improvements["peak_reduction_pct"])
+        + (w_variance * improvements["variance_improvement_pct"])
+        - (w_travel_time * improvements["travel_time_penalty_pct"]) # Subtract the penalty
+    )
+
+    # --- Generate and Log Plots ---
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    analysis_plot_file = f"generated_outputs/evaluation_plots/full_analysis_episode_{episode_num}_{timestamp}.png"
+    travel_time_plot_file = f"generated_outputs/evaluation_plots/travel_time_episode_{episode_num}_{timestamp}.png"
+
+    # Baseline pricing is fixed
+    baseline_pricing = np.full((96, 5), 2.50)
+
+    create_comprehensive_analysis_plot(
+        baseline_departures,
+        agent_departures,
+        baseline_pricing,
+        agent_revenue_per_slot,
+        agent_toll_profile,
+        analysis_plot_file,
+    )
+
+    create_travel_time_comparison_plot(
+        baseline_travel_times,
+        agent_travel_times,
+        travel_time_plot_file,
+    )
 
     print(f"   ✅ Full evaluation complete ({eval_time:.1f}s)")
     print(f"   📊 Agent vehicles: {np.sum(agent_departures):,.0f}")
-    print(
-        f"   📈 Variance improvement: {improvements['variance_improvement_pct']:.1f}%"
-    )
+    print(f"   📈 Variance improvement: {improvements['variance_improvement_pct']:.1f}%")
     print(f"   📉 Peak reduction: {improvements['peak_reduction_pct']:.1f}%")
+    print(f"   ⏳ Travel time penalty: {improvements['travel_time_penalty_pct']:.1f}%")
+    print(f"   ⭐ Full Eval Score: {full_eval_score:.2f}")
 
     return {
         "agent_departures": agent_departures.tolist(),
         "total_departures": int(np.sum(agent_departures)),
         "evaluation_time": eval_time,
         "total_reward": total_reward,
-        "plot_file": plot_file,
+        "analysis_plot_file": analysis_plot_file,
+        "travel_time_plot_file": travel_time_plot_file,
+        "full_eval_score": full_eval_score,
         **improvements,
     }
 
 
 def calculate_improvements(
-    baseline_departures: np.ndarray, agent_departures: np.ndarray
+    baseline_departures: np.ndarray,
+    agent_departures: np.ndarray,
+    baseline_travel_times: np.ndarray,
+    agent_travel_times: np.ndarray,
 ) -> Dict:
-    """Calculate improvement metrics."""
+    """Calculate improvement metrics, including travel time penalty."""
 
+    # --- Standard Metrics ---
     baseline_variance = np.var(baseline_departures)
     agent_variance = np.var(agent_departures)
     variance_improvement = (
@@ -570,15 +594,28 @@ def calculate_improvements(
         ((baseline_cv - agent_cv) / baseline_cv) * 100 if baseline_cv > 0 else 0
     )
 
+    # --- New Travel Time Penalty ---
+    baseline_avg_travel_time = np.mean(baseline_travel_times) if len(baseline_travel_times) > 0 else 0
+    agent_avg_travel_time = np.mean(agent_travel_times) if len(agent_travel_times) > 0 else 0
+
+    travel_time_penalty = 0.0
+    if baseline_avg_travel_time > 0:
+        travel_time_penalty = (
+            (agent_avg_travel_time - baseline_avg_travel_time) / baseline_avg_travel_time
+        ) * 100  # As a percentage
+
     return {
         "variance_improvement_pct": variance_improvement,
         "peak_reduction_pct": peak_reduction,
         "std_improvement_pct": std_improvement,
         "cv_improvement_pct": cv_improvement,
+        "travel_time_penalty_pct": travel_time_penalty,
         "baseline_variance": baseline_variance,
         "agent_variance": agent_variance,
         "baseline_peak": baseline_peak,
         "agent_peak": agent_peak,
+        "baseline_avg_travel_time": baseline_avg_travel_time,
+        "agent_avg_travel_time": agent_avg_travel_time,
     }
 
 
@@ -804,21 +841,18 @@ def optimized_training_system(
                 agent, baseline_data, baseline_departures, episode
             )
 
-            # Calculate overall improvement score
-            overall_improvement = (
-                eval_results["variance_improvement_pct"]
-                + eval_results["peak_reduction_pct"]
-            ) / 2
+            # The new "true" score from the full evaluation
+            current_full_score = eval_results["full_eval_score"]
 
-            if overall_improvement > best_full_score:
-                best_full_score = overall_improvement
+            if current_full_score > best_full_score:
+                best_full_score = current_full_score
                 best_full_episode = episode
 
                 # Save best full model
                 full_model_path = f"generated_outputs/models/best_full_model_episode_{episode}_{timestamp}.pt"
                 torch.save(agent.actor_critic.state_dict(), full_model_path)
                 print(
-                    f"   🏆 NEW BEST FULL MODEL! Overall improvement: {overall_improvement:.2f}%"
+                    f"   🏆 NEW BEST FULL MODEL! Score: {current_full_score:.2f}"
                 )
                 print(f"   💾 Saved: {full_model_path}")
 
@@ -831,8 +865,11 @@ def optimized_training_system(
                     "full_eval_time": eval_results["evaluation_time"],
                     "variance_improvement": eval_results["variance_improvement_pct"],
                     "peak_reduction": eval_results["peak_reduction_pct"],
-                    "overall_improvement": overall_improvement,
+                    "travel_time_penalty": eval_results["travel_time_penalty_pct"],
+                    "full_eval_score": current_full_score,
                     "best_full_score": best_full_score,
+                    "Comprehensive Analysis": wandb.Image(eval_results["analysis_plot_file"]),
+                    "Travel Time Comparison": wandb.Image(eval_results["travel_time_plot_file"]),
                 }
             )
 
