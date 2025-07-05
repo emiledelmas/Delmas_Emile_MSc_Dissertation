@@ -210,7 +210,6 @@ class SumoEnv:
             "--edgedata-output", f"generated_outputs/edgedata_{self.port}.xml",
             "--edgedata-freq", "900", # Write every 15 minutes
             "--queue-output", f"generated_outputs/queue_{self.port}.xml",
-            "--queue-output.period", "900", # Write every 15 minutes
         ]
 
         self.sumo_process = None
@@ -273,6 +272,12 @@ class SumoEnv:
                 time.sleep(RETRY_DELAY)
 
         if not self.traci_connected:
+            # --- NEW: Better error reporting ---
+            stderr_output = self.sumo_process.stderr.read().decode()
+            print("=" * 60)
+            print("CRITICAL: SUMO FAILED TO START. STDERR OUTPUT:")
+            print(stderr_output)
+            print("=" * 60)
             self._cleanup_sumo_process()
             return False
         return True
