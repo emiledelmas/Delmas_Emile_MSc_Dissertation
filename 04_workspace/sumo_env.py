@@ -198,13 +198,17 @@ class SumoEnv:
             "--no-warnings",
             "--no-step-log",
             "--threads",
-            "4",  # Use multiple CPU cores for better performance
+            "4",
             "--lanechange.duration",
-            "0",  # Instant lane changes for speed
+            "0",
             "--collision.action",
-            "warn",  # Handle collisions efficiently
-            "--eager-insert",  # Insert vehicles faster
-            "--mesosim",  # Use mesoscopic simulation for much better speed
+            "warn",
+            "--eager-insert",
+            "--mesosim",
+            # --- NEW: Enable detailed outputs for analysis ---
+            "--tripinfo-output", f"generated_outputs/tripinfo_{self.port}.xml",
+            "--edgedata-output", f"generated_outputs/edgedata_{self.port}.xml",
+            "--queue-output", f"generated_outputs/queue_{self.port}.xml",
         ]
 
         self.sumo_process = None
@@ -335,7 +339,46 @@ class SumoEnv:
         self.persona_decision_log = []
         self.vehicle_start_times = {}
         self.travel_times_per_slot = [[] for _ in range(self.num_time_slots)]
+        # --- NEW: Placeholders for detailed analysis data ---
+        self.all_travel_times = []
+        self.edge_speeds = defaultdict(list)
+        self.queue_lengths = defaultdict(list)
         return self._get_state(), {}
+
+    def _parse_output_files(self):
+        """Parse SUMO's XML output files for detailed analysis."""
+        tripinfo_file = f"generated_outputs/tripinfo_{self.port}.xml"
+        edgedata_file = f"generated_outputs/edgedata_{self.port}.xml"
+        queue_file = f"generated_outputs/queue_{self.port}.xml"
+
+        # Parse tripinfo for 95th percentile travel time
+        if os.path.exists(tripinfo_file):
+            tree = ET.parse(tripinfo_file)
+            root = tree.getroot()
+            for trip in root.findall('tripinfo'):
+                self.all_travel_times.append(float(trip.get('duration')))
+
+        # Parse edgedata for speed analysis
+        if os.path.exists(edgedata_file):
+            tree = ET.parse(edgedata_file)
+            root = tree.getroot()
+            for interval in root.findall('interval'):
+                end_time = float(interval.get('end'))
+                for edge in interval.findall('edge'):
+                    edge_id = edge.get('id')
+                    speed = float(edge.get('speed'))
+                    self.edge_speeds[edge_id].append((end_time, speed))
+
+        # Parse queue data
+        if os.path.exists(queue_file):
+            tree = ET.parse(queue_file)
+            root = tree.getroot()
+            for edge in root.findall('.//edge'):
+                edge_id = edge.get('id')
+                for lane in edge.findall('lane'):
+                    lane_id = lane.get('id')
+                    queue_len = float(lane.get('queueing_length_ms', 0))
+                    self.queue_lengths[lane_id].append(queue_len)
 
     def _get_state(self):
         """
@@ -415,6 +458,9 @@ class SumoEnv:
             np.mean(times) if times else 0 for times in self.travel_times_per_slot
         ]
 
+        # --- NEW: Add detailed analysis data to the output ---
+        percentile_95_travel_time = np.percentile(self.all_travel_times, 95) if self.all_travel_times else 0
+
         return {
             "total_departures": total_departures,
             "demand_variance": demand_variance,
@@ -425,6 +471,9 @@ class SumoEnv:
             "avg_toll_price": avg_toll_price,
             "max_toll_price": max_toll_price,
             "avg_travel_times_per_slot": avg_travel_times_per_slot,
+            "95th_percentile_travel_time": percentile_95_travel_time,
+            "edge_speeds": self.edge_speeds,
+            "queue_lengths": self.queue_lengths,
             # Add vehicle flow diagnostics
             "vehicle_flow_stats": self._get_vehicle_flow_stats()
         }
@@ -617,6 +666,7 @@ class SumoEnv:
         truncated = False
 
         if terminated:
+            self._parse_output_files() # Parse detailed XML outputs
             reward = self._calculate_reward()
             print(f"   ✅ Episode ended. Final SUMO time: {self.current_sim_step}s. Total duration: {(self.current_sim_step - self.start_time_seconds)/3600:.2f}h")
             print(f"   🚗 Vehicles shifted this episode: {self.total_vehicles_shifted}")

@@ -27,6 +27,7 @@ from tqdm import tqdm
 from sumo_env import SumoEnv
 from ppo_components.ppo_agent import PPO
 from plot_analysis import create_comprehensive_analysis_plot, create_travel_time_comparison_plot
+from detailed_analysis_plotter import plot_average_speed_comparison, plot_queue_length_comparison, plot_travel_time_distribution
 
 # Hyperparameter sweep configuration for PPO and reward optimization
 sweep_configuration = {
@@ -464,6 +465,9 @@ def run_full_evaluation(
         done = terminated or truncated
     baseline_info = baseline_env.get_episode_info()
     baseline_travel_times = np.array(baseline_info.get("avg_travel_times_per_slot", []))
+    baseline_all_travel_times = baseline_info.get("all_travel_times", [])
+    baseline_speeds = baseline_info.get("edge_speeds", {})
+    baseline_queues = baseline_info.get("queue_lengths", {})
     baseline_env.close()
     print("   ✅ Baseline simulation complete.")
 
@@ -496,13 +500,16 @@ def run_full_evaluation(
             if 0 <= slot_idx < 96:
                 agent_departures[slot_idx] += departures
     agent_travel_times = np.array(agent_info.get("avg_travel_times_per_slot", []))
+    agent_all_travel_times = agent_info.get("all_travel_times", [])
+    agent_speeds = agent_info.get("edge_speeds", {})
+    agent_queues = agent_info.get("queue_lengths", {})
     agent_revenue_per_slot = np.array(agent_info.get("revenue_per_slot", np.zeros(96)))
     agent_toll_profile = np.array(agent_info.get("toll_profile", np.zeros(96)))
     agent_env.close()
 
     # --- Calculate Improvements and Final Score ---
     improvements = calculate_improvements(
-        baseline_departures, agent_departures, baseline_travel_times, agent_travel_times
+        baseline_departures, agent_departures, baseline_all_travel_times, agent_all_travel_times
     )
 
     # Define weights for the final score
@@ -521,6 +528,9 @@ def run_full_evaluation(
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     analysis_plot_file = f"generated_outputs/evaluation_plots/full_analysis_episode_{episode_num}_{timestamp}.png"
     travel_time_plot_file = f"generated_outputs/evaluation_plots/travel_time_episode_{episode_num}_{timestamp}.png"
+    speed_plot_file = f"generated_outputs/evaluation_plots/speed_episode_{episode_num}_{timestamp}.png"
+    queue_plot_file = f"generated_outputs/evaluation_plots/queue_episode_{episode_num}_{timestamp}.png"
+    dist_plot_file = f"generated_outputs/evaluation_plots/dist_episode_{episode_num}_{timestamp}.png"
 
     # Baseline pricing is fixed
     baseline_pricing = np.full((96, 5), 2.50)
@@ -540,6 +550,24 @@ def run_full_evaluation(
         travel_time_plot_file,
     )
 
+    plot_average_speed_comparison(
+        baseline_speeds,
+        agent_speeds,
+        speed_plot_file,
+    )
+
+    plot_queue_length_comparison(
+        baseline_queues,
+        agent_queues,
+        queue_plot_file,
+    )
+
+    plot_travel_time_distribution(
+        baseline_all_travel_times,
+        agent_all_travel_times,
+        dist_plot_file,
+    )
+
     print(f"   ✅ Full evaluation complete ({eval_time:.1f}s)")
     print(f"   📊 Agent vehicles: {np.sum(agent_departures):,.0f}")
     print(f"   📈 Variance improvement: {improvements['variance_improvement_pct']:.1f}%")
@@ -554,6 +582,9 @@ def run_full_evaluation(
         "total_reward": total_reward,
         "analysis_plot_file": analysis_plot_file,
         "travel_time_plot_file": travel_time_plot_file,
+        "speed_plot_file": speed_plot_file,
+        "queue_plot_file": queue_plot_file,
+        "dist_plot_file": dist_plot_file,
         "full_eval_score": full_eval_score,
         **improvements,
     }
@@ -604,6 +635,10 @@ def calculate_improvements(
             (agent_avg_travel_time - baseline_avg_travel_time) / baseline_avg_travel_time
         ) * 100  # As a percentage
 
+    # --- NEW: 95th Percentile Travel Time ---
+    baseline_p95_travel_time = np.percentile(baseline_travel_times, 95) if len(baseline_travel_times) > 0 else 0
+    agent_p95_travel_time = np.percentile(agent_travel_times, 95) if len(agent_travel_times) > 0 else 0
+
     return {
         "variance_improvement_pct": variance_improvement,
         "peak_reduction_pct": peak_reduction,
@@ -616,6 +651,8 @@ def calculate_improvements(
         "agent_peak": agent_peak,
         "baseline_avg_travel_time": baseline_avg_travel_time,
         "agent_avg_travel_time": agent_avg_travel_time,
+        "baseline_p95_travel_time": baseline_p95_travel_time,
+        "agent_p95_travel_time": agent_p95_travel_time,
     }
 
 
@@ -866,10 +903,14 @@ def optimized_training_system(
                     "variance_improvement": eval_results["variance_improvement_pct"],
                     "peak_reduction": eval_results["peak_reduction_pct"],
                     "travel_time_penalty": eval_results["travel_time_penalty_pct"],
+                    "95th_percentile_travel_time": eval_results["agent_p95_travel_time"],
                     "full_eval_score": current_full_score,
                     "best_full_score": best_full_score,
                     "Comprehensive Analysis": wandb.Image(eval_results["analysis_plot_file"]),
                     "Travel Time Comparison": wandb.Image(eval_results["travel_time_plot_file"]),
+                    "Speed Comparison": wandb.Image(eval_results["speed_plot_file"]),
+                    "Queue Comparison": wandb.Image(eval_results["queue_plot_file"]),
+                    "Travel Time Distribution": wandb.Image(eval_results["dist_plot_file"]),
                 }
             )
 
