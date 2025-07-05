@@ -208,9 +208,9 @@ class SumoEnv:
             # --- NEW: Enable detailed outputs for analysis ---
             "--tripinfo-output", f"generated_outputs/tripinfo_{self.port}.xml",
             "--edgedata-output", f"generated_outputs/edgedata_{self.port}.xml",
-            "--edgedata.freq", "900", # Write every 15 minutes
+            "--edgedata-freq", "900", # Write every 15 minutes
             "--queue-output", f"generated_outputs/queue_{self.port}.xml",
-            "--queue-output.freq", "900", # Write every 15 minutes
+            "--queue-output.period", "900", # Write every 15 minutes
         ]
 
         self.sumo_process = None
