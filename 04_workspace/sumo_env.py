@@ -207,9 +207,8 @@ class SumoEnv:
             "--mesosim",
             # --- NEW: Enable detailed outputs for analysis ---
             "--tripinfo-output", f"generated_outputs/tripinfo_{self.port}.xml",
-            "--edgedata-output", f"generated_outputs/edgedata_{self.port}.xml",
-            "--edgedata-freq", "900", # Write every 15 minutes
             "--queue-output", f"generated_outputs/queue_{self.port}.xml",
+            "--additional-files", "04_workspace/additional_outputs.add.xml",
         ]
 
         self.sumo_process = None
@@ -367,7 +366,7 @@ class SumoEnv:
     def _parse_output_files(self):
         """Parse SUMO's XML output files for detailed analysis."""
         tripinfo_file = f"generated_outputs/tripinfo_{self.port}.xml"
-        edgedata_file = f"generated_outputs/edgedata_{self.port}.xml"
+        edgedata_file = "generated_outputs/edgedata.xml" # Filename is now fixed
         queue_file = f"generated_outputs/queue_{self.port}.xml"
 
         # Parse tripinfo for 95th percentile travel time
