@@ -9,6 +9,7 @@ including speed, queue, and travel time distribution plots.
 import numpy as np
 import matplotlib.pyplot as plt
 import seaborn as sns
+import pandas as pd
 from typing import Dict, List
 
 def plot_average_speed_comparison(baseline_speeds: Dict, agent_speeds: Dict, output_file: str):
