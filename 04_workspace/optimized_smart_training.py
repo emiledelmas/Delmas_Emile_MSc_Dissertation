@@ -464,11 +464,12 @@ def run_full_evaluation(
         _, _, terminated, truncated, _ = baseline_env.step(np.array([0])) # No pricing action
         done = terminated or truncated
     baseline_info = baseline_env.get_episode_info()
+    baseline_env.close() # Close the env to ensure files are written
+    baseline_detailed_data = baseline_env.get_detailed_run_data() # Now parse the files
     baseline_travel_times = np.array(baseline_info.get("avg_travel_times_per_slot", []))
-    baseline_all_travel_times = baseline_info.get("all_travel_times", [])
-    baseline_speeds = baseline_info.get("edge_speeds", {})
-    baseline_queues = baseline_info.get("queue_lengths", {})
-    baseline_env.close()
+    baseline_all_travel_times = baseline_detailed_data.get("all_travel_times", [])
+    baseline_speeds = baseline_detailed_data.get("edge_speeds", {})
+    baseline_queues = baseline_detailed_data.get("queue_lengths", {})
     print("   ✅ Baseline simulation complete.")
 
     # --- Run Agent Simulation ---
@@ -494,18 +495,19 @@ def run_full_evaluation(
 
     # Extract agent results
     agent_info = agent_env.get_episode_info()
+    agent_env.close() # Close the env to ensure files are written
+    agent_detailed_data = agent_env.get_detailed_run_data() # Now parse the files
     agent_departures = np.zeros(96)
     if hasattr(agent_env, "departed_vehicles_log") and agent_env.departed_vehicles_log:
         for _, departures, slot_idx in agent_env.departed_vehicles_log:
             if 0 <= slot_idx < 96:
                 agent_departures[slot_idx] += departures
     agent_travel_times = np.array(agent_info.get("avg_travel_times_per_slot", []))
-    agent_all_travel_times = agent_info.get("all_travel_times", [])
-    agent_speeds = agent_info.get("edge_speeds", {})
-    agent_queues = agent_info.get("queue_lengths", {})
+    agent_all_travel_times = agent_detailed_data.get("all_travel_times", [])
+    agent_speeds = agent_detailed_data.get("edge_speeds", {})
+    agent_queues = agent_detailed_data.get("queue_lengths", {})
     agent_revenue_per_slot = np.array(agent_info.get("revenue_per_slot", np.zeros(96)))
     agent_toll_profile = np.array(agent_info.get("toll_profile", np.zeros(96)))
-    agent_env.close()
 
     # --- Calculate Improvements and Final Score ---
     improvements = calculate_improvements(

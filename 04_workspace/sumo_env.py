@@ -345,6 +345,18 @@ class SumoEnv:
         self.queue_lengths = defaultdict(list)
         return self._get_state(), {}
 
+    def get_detailed_run_data(self):
+        """
+        Parses the output files after the simulation has fully completed and returns the data.
+        This should only be called after the environment is closed.
+        """
+        self._parse_output_files()
+        return {
+            "all_travel_times": self.all_travel_times,
+            "edge_speeds": self.edge_speeds,
+            "queue_lengths": self.queue_lengths,
+        }
+
     def _parse_output_files(self):
         """Parse SUMO's XML output files for detailed analysis."""
         tripinfo_file = f"generated_outputs/tripinfo_{self.port}.xml"
@@ -666,7 +678,6 @@ class SumoEnv:
         truncated = False
 
         if terminated:
-            self._parse_output_files() # Parse detailed XML outputs
             reward = self._calculate_reward()
             print(f"   ✅ Episode ended. Final SUMO time: {self.current_sim_step}s. Total duration: {(self.current_sim_step - self.start_time_seconds)/3600:.2f}h")
             print(f"   🚗 Vehicles shifted this episode: {self.total_vehicles_shifted}")
