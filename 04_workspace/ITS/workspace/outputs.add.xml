@@ -1,5 +1,9 @@
 <additional>
-	<edgeData id="edgedata_900" freq="900" file="../../generated_outputs/edgedata.xml" />
+    <edgeData id="edgedata_300" freq="300" file="../../generated_outputs/edgedata.xml" excludeEmpty="true" withInternal="false">
+        <additional-fields>
+            <field id="queueing_length" />
+        </additional-fields>
+    </edgeData>
 </additional>
 
 

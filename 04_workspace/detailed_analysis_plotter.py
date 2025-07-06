@@ -26,16 +26,23 @@ def plot_average_speed_comparison(baseline_speeds: Dict, agent_speeds: Dict, out
                     all_speeds[time] = []
                 all_speeds[time].append(speed)
         
+        if not all_speeds:
+            return [], []
+
         # Average the speeds at each timestep
         avg_speeds = {time: np.mean(vals) for time, vals in all_speeds.items()}
         sorted_times = sorted(avg_speeds.keys())
         return [avg_speeds[t] for t in sorted_times], sorted_times
 
-    baseline_avg_speeds, baseline_times = get_avg_speed_over_time(baseline_speeds)
-    agent_avg_speeds, agent_times = get_avg_speed_over_time(agent_speeds)
-
-    ax.plot(baseline_times, baseline_avg_speeds, label='Baseline', color='#d62728', alpha=0.8)
-    ax.plot(agent_times, agent_avg_speeds, label='Agent', color='#2ca02c', alpha=0.8)
+    if baseline_speeds:
+        baseline_avg_speeds, baseline_times = get_avg_speed_over_time(baseline_speeds)
+        if baseline_times:
+            ax.plot(baseline_times, baseline_avg_speeds, label='Baseline', color='#d62728', alpha=0.8)
+    
+    if agent_speeds:
+        agent_avg_speeds, agent_times = get_avg_speed_over_time(agent_speeds)
+        if agent_times:
+            ax.plot(agent_times, agent_avg_speeds, label='Agent', color='#2ca02c', alpha=0.8)
 
     ax.set_title('24-Hour Average Vehicle Speed: Baseline vs. Agent', fontsize=16, fontweight='bold')
     ax.set_xlabel('Time of Day (seconds)')
@@ -56,22 +63,29 @@ def plot_queue_length_comparison(baseline_queues: Dict, agent_queues: Dict, outp
     def get_total_queue_over_time(queue_data):
         total_queues = {}
         for lane_id, queues in queue_data.items():
-            for i, q_len in enumerate(queues):
-                if i not in total_queues:
-                    total_queues[i] = 0
-                total_queues[i] += q_len
+            for time, q_len in queues:
+                if time not in total_queues:
+                    total_queues[time] = 0
+                total_queues[time] += q_len
         
+        if not total_queues:
+            return [], []
+            
         sorted_times = sorted(total_queues.keys())
         return [total_queues[t] for t in sorted_times], sorted_times
 
-    baseline_total_queues, baseline_times = get_total_queue_over_time(baseline_queues)
-    agent_total_queues, agent_times = get_total_queue_over_time(agent_queues)
+    if baseline_queues:
+        baseline_total_queues, baseline_times = get_total_queue_over_time(baseline_queues)
+        if baseline_times:
+            ax.plot(baseline_times, baseline_total_queues, label='Baseline', color='#d62728', alpha=0.8)
 
-    ax.plot(baseline_times, baseline_total_queues, label='Baseline', color='#d62728', alpha=0.8)
-    ax.plot(agent_times, agent_total_queues, label='Agent', color='#2ca02c', alpha=0.8)
+    if agent_queues:
+        agent_total_queues, agent_times = get_total_queue_over_time(agent_queues)
+        if agent_times:
+            ax.plot(agent_times, agent_total_queues, label='Agent', color='#2ca02c', alpha=0.8)
 
     ax.set_title('24-Hour Total Queue Length: Baseline vs. Agent', fontsize=16, fontweight='bold')
-    ax.set_xlabel('Time Step')
+    ax.set_xlabel('Time of Day (seconds)')
     ax.set_ylabel('Total Queue Length (meters)')
     ax.legend()
     ax.grid(True, which='both', linestyle='--', linewidth=0.5)

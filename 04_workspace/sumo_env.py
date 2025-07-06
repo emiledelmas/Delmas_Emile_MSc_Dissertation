@@ -184,7 +184,7 @@ class SumoEnv:
         self.sumo_cmd = [
             self.sumo_binary,
             "-c",
-            self.sumo_cfg_file,
+            os.path.abspath(self.sumo_cfg_file),
             "--remote-port",
             str(self.port),
             "--step-length",
@@ -204,10 +204,9 @@ class SumoEnv:
             "--collision.action",
             "warn",
             "--eager-insert",
-            "--mesosim",
             # --- NEW: Enable detailed outputs for analysis ---
             "--tripinfo-output", f"generated_outputs/tripinfo_{self.port}.xml",
-            "--queue-output", f"generated_outputs/queue_{self.port}.xml",
+            "--queue-output", f"generated_outputs/queue_data_{self.port}.xml",
         ]
 
         self.sumo_process = None
@@ -227,10 +226,6 @@ class SumoEnv:
         self.needs_resort = False
 
         self._has_stepped = False  # NEW: track if first simulation step has occurred
-
-        # Performance optimization: reduce unnecessary context switches
-        self._need_context_switch = False  # Only switch when needed
-        self._context_switched = False  # Track if we've already switched
 
     def start_sumo(self):
         """
@@ -365,37 +360,63 @@ class SumoEnv:
     def _parse_output_files(self):
         """Parse SUMO's XML output files for detailed analysis."""
         tripinfo_file = f"generated_outputs/tripinfo_{self.port}.xml"
-        edgedata_file = "generated_outputs/edgedata.xml" # Filename is now fixed
-        queue_file = f"generated_outputs/queue_{self.port}.xml"
+        edgedata_file = "generated_outputs/edgedata.xml"
+        queue_file_port = f"generated_outputs/queue_data_{self.port}.xml"
+        queue_file_static = "generated_outputs/queue_detectors.xml"
 
         # Parse tripinfo for 95th percentile travel time
         if os.path.exists(tripinfo_file):
-            tree = ET.parse(tripinfo_file)
-            root = tree.getroot()
-            for trip in root.findall('tripinfo'):
-                self.all_travel_times.append(float(trip.get('duration')))
+            try:
+                tree = ET.parse(tripinfo_file)
+                root = tree.getroot()
+                for trip in root.findall('tripinfo'):
+                    self.all_travel_times.append(float(trip.get('duration')))
+            except ET.ParseError as e:
+                print(f"⚠️  Warning: Could not parse {tripinfo_file}: {e}")
 
         # Parse edgedata for speed analysis
         if os.path.exists(edgedata_file):
-            tree = ET.parse(edgedata_file)
-            root = tree.getroot()
-            for interval in root.findall('interval'):
-                end_time = float(interval.get('end'))
-                for edge in interval.findall('edge'):
-                    edge_id = edge.get('id')
-                    speed = float(edge.get('speed'))
-                    self.edge_speeds[edge_id].append((end_time, speed))
+            try:
+                tree = ET.parse(edgedata_file)
+                root = tree.getroot()
+                for interval in root.findall('interval'):
+                    end_time = float(interval.get('end'))
+                    for edge in interval.findall('edge'):
+                        edge_id = edge.get('id')
+                        speed_str = edge.get('speed')
+                        if speed_str is not None:
+                            self.edge_speeds[edge_id].append((end_time, float(speed_str)))
+            except ET.ParseError as e:
+                print(f"⚠️  Warning: Could not parse {edgedata_file}: {e}")
 
-        # Parse queue data
+        # Parse queue data from lane area detectors (prefer port-specific, fallback to static)
+        queue_file = queue_file_port if os.path.exists(queue_file_port) else queue_file_static
         if os.path.exists(queue_file):
-            tree = ET.parse(queue_file)
-            root = tree.getroot()
-            for edge in root.findall('.//edge'):
-                edge_id = edge.get('id')
-                for lane in edge.findall('lane'):
-                    lane_id = lane.get('id')
-                    queue_len = float(lane.get('queueing_length', 0))
-                    self.queue_lengths[lane_id].append(queue_len)
+            try:
+                tree = ET.parse(queue_file)
+                root = tree.getroot()
+                intervals = root.findall('interval')
+                if intervals:
+                    for interval in intervals:
+                        end_time = float(interval.get('end'))
+                        for lane in interval.findall('lane'):
+                            lane_id = lane.get('id')
+                            queue_len = float(lane.get('queueing_length', 0))
+                            if queue_len > 0:
+                                self.queue_lengths[lane_id].append((end_time, queue_len))
+                else:
+                    # Try SUMO <queue-export> format
+                    for data in root.findall('data'):
+                        timestep = float(data.get('timestep', 0))
+                        lanes = data.find('lanes')
+                        if lanes is not None:
+                            for lane in lanes.findall('lane'):
+                                lane_id = lane.get('id')
+                                queue_len = float(lane.get('queueing_length', 0))
+                                if queue_len > 0:
+                                    self.queue_lengths[lane_id].append((timestep, queue_len))
+            except ET.ParseError as e:
+                print(f"⚠️  Warning: Could not parse {queue_file}: {e}")
 
     def _get_state(self):
         """
@@ -687,7 +708,9 @@ class SumoEnv:
             print(f"   ✅ Episode ended. Final SUMO time: {self.current_sim_step}s. Total duration: {(self.current_sim_step - self.start_time_seconds)/3600:.2f}h")
             print(f"   🚗 Vehicles shifted this episode: {self.total_vehicles_shifted}")
         else:
-            reward = 0.0
+            # Dense reward: provide a small reward at each step based on revenue
+            step_revenue = self.step_revenue_log[-1] if self.step_revenue_log else 0
+            reward = (step_revenue / 1000.0) * self.beta # Normalize and weight by beta
 
         info = self.get_episode_info() if terminated else {}
 
@@ -823,6 +846,12 @@ class SumoEnv:
                     v['depart'] += self.time_slot_duration
                     v['has_shifted'] = True
                     num_shifted += 1
+                    self.persona_decision_log.append({
+                        'persona': v['persona'],
+                        'shifted': True,
+                        'toll_increase': current_toll - next_slot_toll,
+                        'slot_idx': current_slot_idx
+                    })
 
         if num_shifted > 0:
             self.total_vehicles_shifted += num_shifted
