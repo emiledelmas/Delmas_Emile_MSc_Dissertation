@@ -208,7 +208,6 @@ class SumoEnv:
             # --- NEW: Enable detailed outputs for analysis ---
             "--tripinfo-output", f"generated_outputs/tripinfo_{self.port}.xml",
             "--queue-output", f"generated_outputs/queue_{self.port}.xml",
-            "--additional-files", "04_workspace/additional_outputs.add.xml",
         ]
 
         self.sumo_process = None
