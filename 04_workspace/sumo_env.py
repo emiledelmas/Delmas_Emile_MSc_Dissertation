@@ -498,26 +498,36 @@ class SumoEnv:
         total_departures = np.sum(departures_per_slot)
 
         # --- Peak reduction reward ---
-        # Use configurable baseline peak (can be set via environment attributes)
         baseline_peak = getattr(self, 'baseline_peak', 6000)
         peak_reduction_weight = getattr(self, 'peak_reduction_weight', 1.0)
-
         agent_peak = np.max(departures_per_slot)
         peak_reduction = max(0, baseline_peak - agent_peak)
         peak_reward = (peak_reduction / baseline_peak) * peak_reduction_weight
 
+        # --- Demand variance penalty (NEW) ---
+        variance_penalty_weight = getattr(self, 'variance_penalty_weight', 0.5)
+        demand_variance = np.var(departures_per_slot)
+        # Normalize variance against a baseline expectation
+        baseline_variance = getattr(self, 'baseline_variance', 2000000)
+        variance_penalty = (demand_variance / baseline_variance) * variance_penalty_weight
+        
+        # --- Travel time penalty (NEW) ---
+        travel_time_penalty_weight = getattr(self, 'travel_time_penalty_weight', 1.0)
+        avg_travel_time = np.mean(self.all_travel_times) if self.all_travel_times else 0
+        baseline_travel_time = getattr(self, 'baseline_travel_time', 600) # 10 minutes
+        travel_time_penalty = max(0, (avg_travel_time - baseline_travel_time) / baseline_travel_time) * travel_time_penalty_weight
+
         # --- Excessive toll penalty ---
         toll_penalty_weight = getattr(self, 'toll_penalty_weight', 0.1)
         excessive_toll_threshold = getattr(self, 'excessive_toll_threshold', 5.0)
-
         excessive_toll_penalty = 0.0
         for toll in self.current_toll_profile:
             if toll > excessive_toll_threshold:
                 excessive_toll_penalty += (toll - excessive_toll_threshold) ** 2
-        excessive_toll_penalty = min(excessive_toll_penalty, 10.0)  # Clamp for stability
+        excessive_toll_penalty = min(excessive_toll_penalty, 10.0)
 
         # --- Final reward ---
-        final_reward = peak_reward - toll_penalty_weight * excessive_toll_penalty
+        final_reward = peak_reward - variance_penalty - travel_time_penalty - (toll_penalty_weight * excessive_toll_penalty)
 
         # Clamp for stability
         final_reward = float(np.clip(final_reward, -10.0, 10.0))
