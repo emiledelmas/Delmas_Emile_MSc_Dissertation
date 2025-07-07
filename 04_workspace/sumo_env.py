@@ -206,7 +206,7 @@ class SumoEnv:
             "--eager-insert",
             # --- NEW: Enable detailed outputs for analysis ---
             "--tripinfo-output", f"generated_outputs/tripinfo_{self.port}.xml",
-            "--queue-output", f"generated_outputs/queue_data_{self.port}.xml",
+            "--mesosim", "true",
         ]
 
         self.sumo_process = None
@@ -354,15 +354,12 @@ class SumoEnv:
         return {
             "all_travel_times": self.all_travel_times,
             "edge_speeds": self.edge_speeds,
-            "queue_lengths": self.queue_lengths,
         }
 
     def _parse_output_files(self):
         """Parse SUMO's XML output files for detailed analysis."""
         tripinfo_file = f"generated_outputs/tripinfo_{self.port}.xml"
         edgedata_file = "generated_outputs/edgedata.xml"
-        queue_file_port = f"generated_outputs/queue_data_{self.port}.xml"
-        queue_file_static = "generated_outputs/queue_detectors.xml"
 
         # Parse tripinfo for 95th percentile travel time
         if os.path.exists(tripinfo_file):
@@ -373,6 +370,7 @@ class SumoEnv:
                     self.all_travel_times.append(float(trip.get('duration')))
             except ET.ParseError as e:
                 print(f"⚠️  Warning: Could not parse {tripinfo_file}: {e}")
+
 
         # Parse edgedata for speed analysis
         if os.path.exists(edgedata_file):
@@ -388,35 +386,6 @@ class SumoEnv:
                             self.edge_speeds[edge_id].append((end_time, float(speed_str)))
             except ET.ParseError as e:
                 print(f"⚠️  Warning: Could not parse {edgedata_file}: {e}")
-
-        # Parse queue data from lane area detectors (prefer port-specific, fallback to static)
-        queue_file = queue_file_port if os.path.exists(queue_file_port) else queue_file_static
-        if os.path.exists(queue_file):
-            try:
-                tree = ET.parse(queue_file)
-                root = tree.getroot()
-                intervals = root.findall('interval')
-                if intervals:
-                    for interval in intervals:
-                        end_time = float(interval.get('end'))
-                        for lane in interval.findall('lane'):
-                            lane_id = lane.get('id')
-                            queue_len = float(lane.get('queueing_length', 0))
-                            if queue_len > 0:
-                                self.queue_lengths[lane_id].append((end_time, queue_len))
-                else:
-                    # Try SUMO <queue-export> format
-                    for data in root.findall('data'):
-                        timestep = float(data.get('timestep', 0))
-                        lanes = data.find('lanes')
-                        if lanes is not None:
-                            for lane in lanes.findall('lane'):
-                                lane_id = lane.get('id')
-                                queue_len = float(lane.get('queueing_length', 0))
-                                if queue_len > 0:
-                                    self.queue_lengths[lane_id].append((timestep, queue_len))
-            except ET.ParseError as e:
-                print(f"⚠️  Warning: Could not parse {queue_file}: {e}")
 
     def _get_state(self):
         """
@@ -511,7 +480,6 @@ class SumoEnv:
             "avg_travel_times_per_slot": avg_travel_times_per_slot,
             "95th_percentile_travel_time": percentile_95_travel_time,
             "edge_speeds": self.edge_speeds,
-            "queue_lengths": self.queue_lengths,
             # Add vehicle flow diagnostics
             "vehicle_flow_stats": self._get_vehicle_flow_stats()
         }
