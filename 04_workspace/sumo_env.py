@@ -206,6 +206,7 @@ class SumoEnv:
             "--eager-insert",
             # --- NEW: Enable detailed outputs for analysis ---
             "--tripinfo-output", f"generated_outputs/tripinfo_{self.port}.xml",
+            "--edgedata-output", f"generated_outputs/edgedata_{self.port}.xml",
             "--mesosim", "true",
         ]
 
@@ -499,27 +500,40 @@ class SumoEnv:
 
         # --- Peak reduction reward ---
         baseline_peak = getattr(self, 'baseline_peak', 6000)
-        peak_reduction_weight = getattr(self, 'peak_reduction_weight', 1.0)
-        agent_peak = np.max(departures_per_slot)
+        peak_reduction_weight = getattr(self, 'peak_reduction_weight', 1.5) # Increased weight
+        agent_peak = np.max(departures_per_slot) if total_departures > 0 else 0
         peak_reduction = max(0, baseline_peak - agent_peak)
         peak_reward = (peak_reduction / baseline_peak) * peak_reduction_weight
 
-        # --- Demand variance penalty (NEW) ---
-        variance_penalty_weight = getattr(self, 'variance_penalty_weight', 0.5)
+        # --- Demand variance penalty (with tolerance) ---
+        variance_penalty_weight = getattr(self, 'variance_penalty_weight', 0.75) # Adjusted weight
         demand_variance = np.var(departures_per_slot)
-        # Normalize variance against a baseline expectation
         baseline_variance = getattr(self, 'baseline_variance', 2000000)
-        variance_penalty = (demand_variance / baseline_variance) * variance_penalty_weight
+        variance_increase_ratio = (demand_variance - baseline_variance) / baseline_variance
         
-        # --- Travel time penalty (NEW) ---
+        variance_penalty = 0
+        if variance_increase_ratio > 0.1: # Only penalize if variance is 10% worse than baseline
+            variance_penalty = variance_increase_ratio * variance_penalty_weight
+
+        # --- Travel time penalty (with tolerance) ---
         travel_time_penalty_weight = getattr(self, 'travel_time_penalty_weight', 1.0)
         avg_travel_time = np.mean(self.all_travel_times) if self.all_travel_times else 0
-        baseline_travel_time = getattr(self, 'baseline_travel_time', 600) # 10 minutes
-        travel_time_penalty = max(0, (avg_travel_time - baseline_travel_time) / baseline_travel_time) * travel_time_penalty_weight
+        baseline_travel_time = getattr(self, 'baseline_travel_time', 600)
+        travel_time_increase_ratio = (avg_travel_time - baseline_travel_time) / baseline_travel_time
 
+        travel_time_penalty = 0
+        if travel_time_increase_ratio > 0.05: # Only penalize if travel time is 5% worse
+            travel_time_penalty = travel_time_increase_ratio * travel_time_penalty_weight
+
+        # --- Toll Profile Smoothness Reward (NEW) ---
+        toll_smoothness_weight = getattr(self, 'toll_smoothness_weight', 0.2)
+        toll_variance = np.var(self.current_toll_profile)
+        # Reward for lower variance in tolls, normalized against a reasonable max variance
+        toll_smoothness_reward = (1 - (toll_variance / 10)) * toll_smoothness_weight
+        
         # --- Excessive toll penalty ---
         toll_penalty_weight = getattr(self, 'toll_penalty_weight', 0.1)
-        excessive_toll_threshold = getattr(self, 'excessive_toll_threshold', 5.0)
+        excessive_toll_threshold = getattr(self, 'excessive_toll_threshold', 6.0) # Increased threshold
         excessive_toll_penalty = 0.0
         for toll in self.current_toll_profile:
             if toll > excessive_toll_threshold:
@@ -527,7 +541,7 @@ class SumoEnv:
         excessive_toll_penalty = min(excessive_toll_penalty, 10.0)
 
         # --- Final reward ---
-        final_reward = peak_reward - variance_penalty - travel_time_penalty - (toll_penalty_weight * excessive_toll_penalty)
+        final_reward = (peak_reward + toll_smoothness_reward) - variance_penalty - travel_time_penalty - (toll_penalty_weight * excessive_toll_penalty)
 
         # Clamp for stability
         final_reward = float(np.clip(final_reward, -10.0, 10.0))

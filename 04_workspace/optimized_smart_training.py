@@ -531,7 +531,6 @@ def run_full_evaluation(
     analysis_plot_file = f"generated_outputs/evaluation_plots/full_analysis_episode_{episode_num}_{timestamp}.png"
     travel_time_plot_file = f"generated_outputs/evaluation_plots/travel_time_episode_{episode_num}_{timestamp}.png"
     speed_plot_file = f"generated_outputs/evaluation_plots/speed_episode_{episode_num}_{timestamp}.png"
-    queue_plot_file = f"generated_outputs/evaluation_plots/queue_episode_{episode_num}_{timestamp}.png"
     dist_plot_file = f"generated_outputs/evaluation_plots/dist_episode_{episode_num}_{timestamp}.png"
 
     # Baseline pricing is fixed
@@ -556,12 +555,6 @@ def run_full_evaluation(
         baseline_speeds,
         agent_speeds,
         speed_plot_file,
-    )
-
-    plot_queue_length_comparison(
-        baseline_queues,
-        agent_queues,
-        queue_plot_file,
     )
 
     plot_travel_time_distribution(
@@ -911,7 +904,6 @@ def optimized_training_system(
                     "Comprehensive Analysis": wandb.Image(eval_results["analysis_plot_file"]),
                     "Travel Time Comparison": wandb.Image(eval_results["travel_time_plot_file"]),
                     "Speed Comparison": wandb.Image(eval_results["speed_plot_file"]),
-                    "Queue Comparison": wandb.Image(eval_results["queue_plot_file"]),
                     "Travel Time Distribution": wandb.Image(eval_results["dist_plot_file"]),
                 }
             )
