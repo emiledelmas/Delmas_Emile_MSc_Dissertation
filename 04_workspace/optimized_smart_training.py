@@ -578,7 +578,6 @@ def run_full_evaluation(
         "analysis_plot_file": analysis_plot_file,
         "travel_time_plot_file": travel_time_plot_file,
         "speed_plot_file": speed_plot_file,
-        "queue_plot_file": queue_plot_file,
         "dist_plot_file": dist_plot_file,
         "full_eval_score": full_eval_score,
         **improvements,
