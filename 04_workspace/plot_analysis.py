@@ -42,18 +42,9 @@ def create_comprehensive_analysis_plot(
     # Create a complex grid layout
     gs = fig.add_gridspec(3, 3, height_ratios=[1, 1, 1], width_ratios=[1, 1, 1])
 
-    # Time axis should be dynamically sized based on the data length
-    num_slots = len(baseline_departures)
-    time_hours = np.arange(num_slots) * 0.25
-    
-    # Dynamic ticks based on number of slots
-    if num_slots > 48: # More than 12 hours
-        tick_interval = 16 # Every 4 hours
-    else: # Less than 12 hours
-        tick_interval = 4 # Every hour
-
-    time_labels = [f"{int(h):02d}:{int((h % 1) * 60):02d}" for h in time_hours[::tick_interval]]
-    tick_positions = np.arange(0, num_slots, tick_interval)
+    # Time axis (24 hours in 15-minute slots)
+    time_hours = np.arange(96) * 0.25
+    time_labels = [f"{int(h):02d}:{int((h % 1) * 60):02d}" for h in time_hours[::4]]  # Every hour
 
     # Color scheme
     baseline_color = '#d62728'  # Red
@@ -72,8 +63,8 @@ def create_comprehensive_analysis_plot(
     ax1.set_ylabel('Vehicles per 15-min slot')
     ax1.legend(fontsize=11)
     ax1.grid(True, alpha=0.3)
-    ax1.set_xticks(tick_positions)
-    ax1.set_xticklabels(time_labels)
+    ax1.set_xticks(range(0, 25, 4))
+    ax1.set_xticklabels([f"{h}:00" for h in range(0, 25, 4)])
 
     # Add improvement percentages
     total_baseline = np.sum(baseline_departures)
@@ -139,8 +130,8 @@ def create_comprehensive_analysis_plot(
     ax3.set_ylabel('Revenue (€)')
     ax3.legend(fontsize=11)
     ax3.grid(True, alpha=0.3)
-    ax3.set_xticks(tick_positions)
-    ax3.set_xticklabels(time_labels)
+    ax3.set_xticks(range(0, 25, 4))
+    ax3.set_xticklabels([f"{h}:00" for h in range(0, 25, 4)])
 
     # Add total revenue comparison
     revenue_improvement = ((agent_total_revenue - baseline_total_revenue) / baseline_total_revenue) * 100
@@ -168,8 +159,8 @@ def create_comprehensive_analysis_plot(
     ax4.set_ylabel('Toll Price (€)')
     ax4.legend(fontsize=11)
     ax4.grid(True, alpha=0.3)
-    ax4.set_xticks(tick_positions)
-    ax4.set_xticklabels(time_labels)
+    ax4.set_xticks(range(0, 25, 4))
+    ax4.set_xticklabels([f"{h}:00" for h in range(0, 25, 4)])
 
     # 5. CONGESTION REDUCTION (Second Row Center-Right)
     ax5 = fig.add_subplot(gs[2, 0])
