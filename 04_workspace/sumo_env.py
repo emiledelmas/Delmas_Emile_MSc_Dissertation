@@ -360,7 +360,7 @@ class SumoEnv:
     def _parse_output_files(self):
         """Parse SUMO's XML output files for detailed analysis."""
         tripinfo_file = f"generated_outputs/tripinfo_{self.port}.xml"
-        edgedata_file = "generated_outputs/edgedata.xml"
+        edgedata_file = f"generated_outputs/edgedata_{self.port}.xml"
 
         # Parse tripinfo for 95th percentile travel time
         if os.path.exists(tripinfo_file):
@@ -447,7 +447,13 @@ class SumoEnv:
                 departures_per_slot[slot_idx] += count
 
         demand_variance = np.var(departures_per_slot) if total_departures > 1 else 0.0
-        total_revenue = sum(self.step_revenue_log)
+        
+        # Correctly aggregate revenue per slot from the log of (revenue, slot_idx) tuples
+        total_revenue = sum(rev for rev, _ in self.step_revenue_log)
+        revenue_per_slot = np.zeros(num_slots)
+        for rev, slot_idx in self.step_revenue_log:
+            if 0 <= slot_idx < num_slots:
+                revenue_per_slot[slot_idx] += rev
 
         # Ensure toll profile is not empty before calculating stats
         if self.current_toll_profile.size > 0:
@@ -481,7 +487,8 @@ class SumoEnv:
             "avg_travel_times_per_slot": avg_travel_times_per_slot,
             "95th_percentile_travel_time": percentile_95_travel_time,
             "edge_speeds": self.edge_speeds,
-            "toll_profile": self.current_toll_profile.tolist(), # Add this line
+            "toll_profile": self.current_toll_profile.tolist(),
+            "revenue_per_slot": revenue_per_slot.tolist(),
             # Add vehicle flow diagnostics
             "vehicle_flow_stats": self._get_vehicle_flow_stats()
         }
@@ -669,7 +676,7 @@ class SumoEnv:
                 step_revenue = step_departures * safe_toll
                 assert step_departures >= 0, "Negative departures!"
                 assert step_revenue >= 0, "Negative step revenue!"
-                self.step_revenue_log.append(step_revenue)
+                self.step_revenue_log.append((step_revenue, current_slot_idx))
 
         except (traci.TraCIException, traci.exceptions.FatalTraCIError) as e:
             error_msg = str(e).lower()
@@ -702,7 +709,7 @@ class SumoEnv:
             print(f"   🚗 Vehicles shifted this episode: {self.total_vehicles_shifted}")
         else:
             # Dense reward: provide a small reward at each step based on revenue
-            step_revenue = self.step_revenue_log[-1] if self.step_revenue_log else 0
+            step_revenue = self.step_revenue_log[-1][0] if self.step_revenue_log else 0
             reward = (step_revenue / 1000.0) * self.beta # Normalize and weight by beta
 
         info = self.get_episode_info() if terminated else {}
