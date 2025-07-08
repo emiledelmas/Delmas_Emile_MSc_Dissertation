@@ -481,6 +481,7 @@ class SumoEnv:
             "avg_travel_times_per_slot": avg_travel_times_per_slot,
             "95th_percentile_travel_time": percentile_95_travel_time,
             "edge_speeds": self.edge_speeds,
+            "toll_profile": self.current_toll_profile.tolist(), # Add this line
             # Add vehicle flow diagnostics
             "vehicle_flow_stats": self._get_vehicle_flow_stats()
         }
@@ -525,11 +526,11 @@ class SumoEnv:
         if travel_time_increase_ratio > 0.05: # Only penalize if travel time is 5% worse
             travel_time_penalty = travel_time_increase_ratio * travel_time_penalty_weight
 
-        # --- Toll Profile Smoothness Reward (NEW) ---
-        toll_smoothness_weight = getattr(self, 'toll_smoothness_weight', 0.2)
+        # --- Toll Variance Penalty (NEW) ---
+        toll_variance_penalty_weight = getattr(self, 'toll_variance_penalty_weight', 0.2)
         toll_variance = np.var(self.current_toll_profile)
-        # Reward for lower variance in tolls, normalized against a reasonable max variance
-        toll_smoothness_reward = (1 - (toll_variance / 10)) * toll_smoothness_weight
+        # Penalize high variance in tolls to encourage smoother changes
+        toll_variance_penalty = (toll_variance / 10) * toll_variance_penalty_weight
         
         # --- Excessive toll penalty ---
         toll_penalty_weight = getattr(self, 'toll_penalty_weight', 0.1)
@@ -541,7 +542,7 @@ class SumoEnv:
         excessive_toll_penalty = min(excessive_toll_penalty, 10.0)
 
         # --- Final reward ---
-        final_reward = (peak_reward + toll_smoothness_reward) - variance_penalty - travel_time_penalty - (toll_penalty_weight * excessive_toll_penalty)
+        final_reward = peak_reward - variance_penalty - travel_time_penalty - toll_variance_penalty - (toll_penalty_weight * excessive_toll_penalty)
 
         # Clamp for stability
         final_reward = float(np.clip(final_reward, -10.0, 10.0))
