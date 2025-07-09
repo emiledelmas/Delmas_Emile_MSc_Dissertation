@@ -212,7 +212,7 @@ def run_training_episode_optimized(agent: PPO, env: SumoEnv) -> Tuple[float, Dic
     """Run a single training episode with optimized performance."""
 
     obs, _ = env.reset()
-    total_reward = 0.0
+    # total_reward = 0.0 # This is no longer the source of truth for the final reward
     step_count = 0
     done = False
 
@@ -242,7 +242,7 @@ def run_training_episode_optimized(agent: PPO, env: SumoEnv) -> Tuple[float, Dic
         unit="steps",
         leave=False,
         ncols=100,
-        bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}] Reward: {postfix}",
+        bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]",
     )
 
     episode_start_time = time.time()
@@ -262,13 +262,12 @@ def run_training_episode_optimized(agent: PPO, env: SumoEnv) -> Tuple[float, Dic
             (obs, action, reward, value.item(), action_logprob.item())
         )
 
-        total_reward += reward
+        # total_reward += reward # We no longer sum the (misleading) per-step rewards
         step_count += 1
         obs = next_obs
 
         # Update progress bar
         pbar.update(1)
-        pbar.set_postfix_str(f"{total_reward:.2f}")
 
         # Update total if we exceed the estimate
         if step_count > pbar.total:
@@ -291,15 +290,22 @@ def run_training_episode_optimized(agent: PPO, env: SumoEnv) -> Tuple[float, Dic
 
     # Process all experiences at once at the end of the episode
     if episode_experiences:
-        # Add all experiences to buffer
+        # --- REWARD FIX: Calculate the true terminal reward ---
+        # The environment's step() provides a dense, revenue-based reward which is misleading.
+        # We must use the comprehensive terminal reward for learning.
+        final_reward = env._calculate_reward()
+        print(f"   🧠 True terminal reward for GAE: {final_reward:.2f}")
+
+        # Add all experiences to buffer, REPLACING the per-step reward with the final one
         for (
             exp_obs,
             exp_action,
-            exp_reward,
+            _,  # Original per-step reward is now ignored
             exp_value,
             exp_logprob,
         ) in episode_experiences:
-            agent.memory.push(exp_obs, exp_action, exp_reward, exp_value, exp_logprob)
+            # We push the single, final reward for every step in the episode.
+            agent.memory.push(exp_obs, exp_action, final_reward, exp_value, exp_logprob)
 
         # Calculate final value for GAE
         with torch.no_grad():
@@ -308,7 +314,7 @@ def run_training_episode_optimized(agent: PPO, env: SumoEnv) -> Tuple[float, Dic
                 agent.actor_critic.get_value(obs_tensor).item() if not done else 0.0
             )
 
-        # Calculate advantages for the entire buffer
+        # Calculate advantages for the entire buffer using the CORRECTED rewards
         agent.memory.GAE_cal(last_value)
 
         # Perform single optimization at episode end
@@ -319,6 +325,9 @@ def run_training_episode_optimized(agent: PPO, env: SumoEnv) -> Tuple[float, Dic
 
     # Close progress bar
     pbar.close()
+
+    # Use the true final reward for logging and reporting
+    total_reward = final_reward if 'final_reward' in locals() else -999
 
     print(
         f"[{time.strftime('%H:%M:%S')}] Episode complete. Steps: {step_count}, Reward: {total_reward:.2f}"
@@ -334,6 +343,7 @@ def run_training_episode_optimized(agent: PPO, env: SumoEnv) -> Tuple[float, Dic
     )
 
     return total_reward, episode_info
+
 
 
 def run_quick_evaluation(
