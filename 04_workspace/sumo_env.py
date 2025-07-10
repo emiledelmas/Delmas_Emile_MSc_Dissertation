@@ -447,7 +447,7 @@ class SumoEnv:
                 departures_per_slot[slot_idx] += count
 
         demand_variance = np.var(departures_per_slot) if total_departures > 1 else 0.0
-        
+
         # Correctly aggregate revenue per slot from the log of (revenue, slot_idx) tuples
         total_revenue = sum(rev for rev, _ in self.step_revenue_log)
         revenue_per_slot = np.zeros(num_slots)
@@ -518,7 +518,7 @@ class SumoEnv:
         demand_variance = np.var(departures_per_slot)
         baseline_variance = getattr(self, 'baseline_variance', 2000000)
         variance_increase_ratio = (demand_variance - baseline_variance) / baseline_variance
-        
+
         variance_penalty = 0
         if variance_increase_ratio > 0.1: # Only penalize if variance is 10% worse than baseline
             variance_penalty = variance_increase_ratio * variance_penalty_weight
@@ -538,7 +538,7 @@ class SumoEnv:
         toll_variance = np.var(self.current_toll_profile)
         # Penalize high variance in tolls to encourage smoother changes
         toll_variance_penalty = (toll_variance / 10) * toll_variance_penalty_weight
-        
+
         # --- Excessive toll penalty ---
         toll_penalty_weight = getattr(self, 'toll_penalty_weight', 0.1)
         excessive_toll_threshold = getattr(self, 'excessive_toll_threshold', 6.0) # Increased threshold

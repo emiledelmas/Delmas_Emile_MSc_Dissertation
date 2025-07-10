@@ -250,12 +250,11 @@ def run_full_agent_evaluation(model_path: str) -> Tuple[np.ndarray, Dict, np.nda
     slot_duration = 900  # 15 minutes in seconds
     num_slots = 96
     agent_revenue_per_slot = np.zeros(num_slots)
-    sim_time = env.start_time_seconds
-    for step_revenue in env.step_revenue_log:
-        slot_idx = int((sim_time - env.start_time_seconds) // slot_duration)
-        if 0 <= slot_idx < num_slots:
-            agent_revenue_per_slot[slot_idx] += step_revenue
-        sim_time += env.sim_step_length  # Advance time by step length
+    # --- FIX: Correctly iterate over the log of (revenue, slot_idx) tuples ---
+    if hasattr(env, 'step_revenue_log'):
+        for revenue, slot_idx in env.step_revenue_log:
+            if 0 <= slot_idx < num_slots:
+                agent_revenue_per_slot[slot_idx] += revenue
 
     # --- FIX: Calculate average agent toll correctly using the actual toll profile ---
     # The previous calculation was incorrectly using agent_pricing, which stores actions (toll changes), not absolute tolls.
