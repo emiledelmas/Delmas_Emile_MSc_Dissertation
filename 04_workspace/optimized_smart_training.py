@@ -393,7 +393,7 @@ def run_quick_evaluation(
                 agent_departures_quick[slot_idx] += departures
 
     # Slice the full baseline data to match the quick evaluation period
-    start_slot = eval_env.start_time_seconds // eval_env.time_slot_duration
+    start_slot = int(eval_env.start_time_seconds // eval_env.time_slot_duration)
     end_slot = start_slot + eval_env.num_time_slots
     baseline_departures_quick = np.array(baseline_data["departures_per_slot"][start_slot:end_slot])
 
