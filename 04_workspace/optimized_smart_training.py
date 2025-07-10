@@ -347,11 +347,13 @@ def run_training_episode_optimized(agent: PPO, env: SumoEnv) -> Tuple[float, Dic
 
 
 def run_quick_evaluation(
-    agent: PPO, baseline_data: Dict, episode_num: int, eval_type: str = "peak_hours"
+    agent: PPO, baseline_data: Dict, episode_num: int, eval_type: str = "daily_sample"
 ) -> Dict:
-    """Run QUICK evaluation (4-12 hours instead of 24)."""
-
-    print(f"⚡ Running quick evaluation (Episode {episode_num})...")
+    """
+    Run QUICK evaluation and calculate a score that mirrors the full evaluation.
+    This provides a more reliable early indicator of performance.
+    """
+    print(f"⚡ Running quick evaluation (Episode {episode_num}, Type: {eval_type})...")
 
     eval_env = create_quick_evaluation_environment(episode_num, eval_type)
     start_time = time.time()
@@ -360,99 +362,68 @@ def run_quick_evaluation(
     obs, _ = eval_env.reset()
     total_reward = 0.0
     done = False
-    step_count = 0
-
     agent.actor_critic.eval()
 
-    # Create progress bar for evaluation
     max_estimated_steps = int(eval_env.sim_max_steps / eval_env.sim_step_length)
     eval_pbar = tqdm(
-        total=max_estimated_steps,
-        desc="Quick Evaluation",
-        unit="steps",
-        leave=False,
-        ncols=100,
-        bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}] Reward: {postfix}",
+        total=max_estimated_steps, desc="Quick Evaluation", unit="steps", leave=False, ncols=100
     )
-
-    eval_start_time = time.time()
-    max_eval_duration = 600  # 10 minutes max for quick eval
 
     while not done:
         with torch.no_grad():
             obs_tensor = torch.FloatTensor(obs).unsqueeze(0)
             action_tensor, _, _ = agent.actor_critic.act(obs_tensor)
             action = action_tensor.cpu().numpy().flatten()
-
-        next_obs, reward, terminated, truncated, info = eval_env.step(action)
+        next_obs, reward, terminated, truncated, _ = eval_env.step(action)
         done = terminated or truncated
-
-        # Handle environment errors gracefully
-        if "error" in info:
-            print(f"   ⚠️ Quick evaluation error: {info['error']}")
-            eval_pbar.close()
-            eval_env.close()
-            agent.actor_critic.train()
-            return {
-                "total_departures": 0,
-                "evaluation_time": time.time() - start_time,
-                "total_reward": -1000,  # Penalty for failed evaluation
-                "departure_ratio": 0.0,
-                "estimated_improvement": -100,
-                "eval_type": eval_type,
-                "error": info["error"],
-            }
-
         total_reward += reward
-        step_count += 1
         obs = next_obs
-
-        # Update progress bar
         eval_pbar.update(1)
-        eval_pbar.set_postfix_str(f"{total_reward:.2f}")
 
-        # Safety check: if evaluation is taking too long, terminate it
-        eval_duration = time.time() - eval_start_time
-        if eval_duration > max_eval_duration:
-            print(
-                f"\n   ⚠️ Quick eval timeout after {eval_duration:.1f}s ({step_count} steps). Terminating early."
-            )
-            done = True
-            break
-
-    # Close progress bar
     eval_pbar.close()
     agent.actor_critic.train()
-
     eval_time = time.time() - start_time
 
-    # Extract results
-    episode_info = eval_env.get_episode_info()
-
-    # Get departure data
-    total_departures = 0
+    # --- NEW: More Robust Quick Score Calculation ---
+    # Get agent's departure data for the evaluated period
+    agent_departures_quick = np.zeros(eval_env.num_time_slots)
     if hasattr(eval_env, "departed_vehicles_log") and eval_env.departed_vehicles_log:
-        for time_sec, departures, slot_idx in eval_env.departed_vehicles_log:
-            total_departures += departures
+        for _, departures, slot_idx in eval_env.departed_vehicles_log:
+            if 0 <= slot_idx < eval_env.num_time_slots:
+                agent_departures_quick[slot_idx] += departures
 
+    # Slice the full baseline data to match the quick evaluation period
+    start_slot = eval_env.start_time_seconds // eval_env.time_slot_duration
+    end_slot = start_slot + eval_env.num_time_slots
+    baseline_departures_quick = np.array(baseline_data["departures_per_slot"][start_slot:end_slot])
+
+    # Calculate improvements for this specific period
+    improvements = calculate_improvements(
+        baseline_departures_quick, agent_departures_quick, np.array([]), np.array([])
+    )
+
+    # Use a score that mirrors the full evaluation score (without travel time penalty for speed)
+    w_peak = 0.5
+    w_variance = 0.5
+    quick_eval_score = (
+        (w_peak * improvements["peak_reduction_pct"])
+        + (w_variance * improvements["variance_improvement_pct"])
+    )
+
+    total_departures = int(np.sum(agent_departures_quick))
     eval_env.close()
 
     print(f"   ✅ Quick evaluation complete ({eval_time:.1f}s)")
-    print(f"   📊 Agent vehicles: {total_departures:,}")
-
-    # Simple improvement estimate (not as accurate as full eval, but much faster)
-    baseline_total = baseline_data["total_departures"]
-    departure_ratio = total_departures / baseline_total if baseline_total > 0 else 1.0
-
-    # Rough variance improvement estimate based on reward
-    estimated_improvement = (total_reward / 100) * 5  # Heuristic scaling
+    print(f"   📊 Agent vehicles (quick): {total_departures:,}")
+    print(f"   📈 Quick Variance Improvement: {improvements['variance_improvement_pct']:.1f}%")
+    print(f"   📉 Quick Peak Reduction: {improvements['peak_reduction_pct']:.1f}%")
+    print(f"   ⭐ Quick Eval Score: {quick_eval_score:.2f}")
 
     return {
         "total_departures": total_departures,
         "evaluation_time": eval_time,
-        "total_reward": total_reward,
-        "departure_ratio": departure_ratio,
-        "estimated_improvement": estimated_improvement,
+        "total_reward": total_reward, # Keep original reward for logging
+        "quick_eval_score": quick_eval_score, # This is the new, more reliable score
         "eval_type": eval_type,
     }
 
@@ -711,7 +682,7 @@ def optimized_training_system(
     full_eval_frequency: int = 25,  # Full eval every 25 episodes
     training_duration_hours: float = 1.5,
     training_periods: List[str] = ["morning_peak", "afternoon_peak", "mid_afternoon"],
-    quick_eval_type: str = "peak_hours",  # "peak_hours", "daily_sample", "short_day"
+    quick_eval_type: str = "daily_sample",  # "peak_hours", "daily_sample", "short_day"
 ):
     """Optimized training system with progressive evaluation."""
 
@@ -851,9 +822,7 @@ def optimized_training_system(
             )
 
             # Track if this is the best quick evaluation
-            current_score = eval_results["total_reward"] + eval_results.get(
-                "estimated_improvement", 0
-            )
+            current_score = eval_results["quick_eval_score"]
             if current_score > best_quick_score:
                 best_quick_score = current_score
                 best_quick_episode = episode
