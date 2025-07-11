@@ -44,6 +44,7 @@
 
 	<vTypeDistribution id="PKW" vTypes="HDC CAV2 CAV4"/>
 	<vTypeDistribution id="LKW" vTypes="HDT CAT2 CAT4"/>
+    <vTypeDistribution id="Truck" vTypes="HDT CAT2 CAT4"/>
 
 </additional>
 
