@@ -940,17 +940,18 @@ class SumoEnv:
 
         # 3. Find the cheapest slot and re-schedule Plannable Freight
         cheapest_slot_idx = np.argmin(booking_price_vector)
-        cheapest_slot_time = cheapest_slot_idx * self.time_slot_duration
+        cheapest_slot_start_time = cheapest_slot_idx * self.time_slot_duration
         
         num_trucks_rescheduled = 0
         for veh_id, v in self.vehicle_queue.items():
             if v['persona'] == 'plannable_freight':
-                # Move truck to the start of the cheapest 15-min slot
-                v['depart'] = cheapest_slot_time
+                # --- FIX: Distribute departure times within the slot to prevent overload ---
+                departure_offset = random.uniform(0, self.time_slot_duration)
+                v['depart'] = cheapest_slot_start_time + departure_offset
                 num_trucks_rescheduled += 1
         
         if num_trucks_rescheduled > 0:
-            print(f"[STRATEGY] Re-scheduled {num_trucks_rescheduled} 'Plannable Freight' HGVs to the cheapest slot: {cheapest_slot_idx} ({cheapest_slot_time/3600:.1f}h).")
+            print(f"[STRATEGY] Re-scheduled {num_trucks_rescheduled} 'Plannable Freight' HGVs to the cheapest slot: {cheapest_slot_idx} ({cheapest_slot_start_time/3600:.1f}h).")
             self.needs_resort = True # Critical: The queue must be re-sorted after this
 
         # --- W&B LOGGING: Capture demand profile AFTER strategic booking ---
