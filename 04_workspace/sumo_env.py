@@ -41,12 +41,12 @@ class SumoEnv:
     SUMO Environment for Multi-Objective Reinforcement Learning.
     Supports both traffic smoothing and revenue generation objectives.
 
-    Driver Personas (Updated 2025):
-    - Business/Stressed Drivers (36%): VoT €38.59/hr, threshold €4.00
-    - Pragmatic Commuters (13%): VoT €15.77/hr, threshold €2.50
-    - Price-Sensitive/Other (51%): VoT €14.33/hr, threshold €1.50
-
-    Based on TII PAG Unit 6.11 (2011 base, uprated to 2025) and NHTS 2023 data.
+    Driver Personas (The Grand Unified Plan):
+    - Heavy Goods Vehicles (HGVs) - 8% of total traffic:
+        - Plannable Freight (5.6% total): Use a 48-hour booking system to find the cheapest travel time.
+        - Time-Critical Freight (2.4% total): Behave like business_stressed_driver, will not use the booking system.
+    - Light Vehicles (Cars) - 92% of total traffic:
+        - Utility-driven personas who perform short-horizon shifts based on real-time tolls.
     """
 
     MINIMUM_TOLL_PRICE = 2.00  # Increased minimum toll
@@ -98,25 +98,43 @@ class SumoEnv:
 
         # Advanced Persona Parameters (Utility-Based Model)
         self.persona_parameters = {
+            # --- Heavy Goods Vehicles (HGVs) ---
+            "plannable_freight": {
+                "vot": 5.0,  # Low VoT, they are cost-sensitive
+                "schedule_delay_penalty": 0.1, # Very low penalty, they are flexible
+                "share": 0.056, # 70% of 8%
+                "vtype": "Truck",
+            },
+            "time_critical_freight": {
+                "vot": 38.59, # High VoT, similar to business drivers
+                "schedule_delay_penalty": 1000, # High penalty, they will not shift tactically
+                "share": 0.024, # 30% of 8%
+                "vtype": "Truck",
+            },
+            # --- Light Vehicles (Cars) ---
             "habitual_driver": {
-                "vot": 0,  # Value of Time (€/hour) - Insesitive to time savings
-                "schedule_delay_penalty": 1000,  # Effectively infinite penalty for shifting
-                "share": 0.10, # 10% of drivers who will not shift
+                "vot": 0,
+                "schedule_delay_penalty": 1000,
+                "share": 0.092, # 10% of 92%
+                "vtype": "PKW",
             },
             "business_stressed_driver": {
                 "vot": 38.59,
-                "schedule_delay_penalty": 4.00, # Corresponds to old threshold
-                "share": 0.32, # Adjusted share
+                "schedule_delay_penalty": 4.00,
+                "share": 0.2944, # 32% of 92%
+                "vtype": "PKW",
             },
             "pragmatic_commuter": {
                 "vot": 15.77,
                 "schedule_delay_penalty": 2.50,
-                "share": 0.12, # Adjusted share
+                "share": 0.1104, # 12% of 92%
+                "vtype": "PKW",
             },
             "price_sensitive_other": {
                 "vot": 14.33,
                 "schedule_delay_penalty": 1.50,
-                "share": 0.46, # Adjusted share
+                "share": 0.4232, # 46% of 92%
+                "vtype": "PKW",
             },
         }
         # Create helper lists for efficient random sampling
@@ -228,6 +246,11 @@ class SumoEnv:
 
         self._has_stepped = False  # NEW: track if first simulation step has occurred
 
+        # --- NEW: W&B Logging Placeholders ---
+        self.initial_demand_profile = None
+        self.post_strategic_demand_profile = None
+        self.persona_counts = defaultdict(int)
+
     def start_sumo(self):
         """
         Starts the SUMO simulation as a subprocess and connects TraCI.
@@ -305,6 +328,7 @@ class SumoEnv:
                     return np.full(self.observation_space.shape, -1.0), {}
 
         self._parse_emitter_file()
+        self._strategic_booking_pre_simulation()
         self._has_stepped = False
         if not self.traci_connected:
             print("[RESET] TraCI not connected after SUMO start!")
@@ -344,6 +368,12 @@ class SumoEnv:
         self.all_travel_times = []
         self.edge_speeds = defaultdict(list)
         self.queue_lengths = defaultdict(list)
+
+        # --- NEW: Reset W&B logging data ---
+        self.initial_demand_profile = np.zeros(self.num_time_slots)
+        self.post_strategic_demand_profile = np.zeros(self.num_time_slots)
+        self.persona_counts = defaultdict(int)
+        
         return self._get_state(), {}
 
     def get_detailed_run_data(self):
@@ -490,7 +520,15 @@ class SumoEnv:
             "toll_profile": self.current_toll_profile.tolist(),
             "revenue_per_slot": revenue_per_slot.tolist(),
             # Add vehicle flow diagnostics
-            "vehicle_flow_stats": self._get_vehicle_flow_stats()
+            "vehicle_flow_stats": self._get_vehicle_flow_stats(),
+            # --- W&B Logging Data ---
+            # The training script should use this data to create plots.
+            "wandb_logging": {
+                "initial_demand_profile": self.initial_demand_profile.tolist(),
+                "post_strategic_demand_profile": self.post_strategic_demand_profile.tolist(),
+                "final_demand_profile": departures_per_slot.tolist(),
+                "persona_counts": dict(self.persona_counts),
+            }
         }
 
     def _calculate_reward(self):
@@ -829,6 +867,10 @@ class SumoEnv:
         num_shifted = 0
         for veh_id in list(self.vehicles_to_emit):
             v = self.vehicle_queue[veh_id]
+            # --- UNIFIED PLAN CHANGE: Only apply tactical shifting to Cars ---
+            if v['persona'] in ["plannable_freight", "time_critical_freight"]:
+                continue
+
             # Consider vehicles scheduled for the current slot that haven't shifted yet
             if slot_start_time <= v['depart'] < slot_end_time and not v['has_shifted']:
                 persona_params = self.persona_parameters[v['persona']]
@@ -858,38 +900,128 @@ class SumoEnv:
             self.needs_resort = True # The queue must be re-sorted
             print(f"[SHIFT] Slot {current_slot_idx}: Shifted {num_shifted} vehicles based on utility.")
 
+    def _strategic_booking_pre_simulation(self):
+        """
+        Implements the pre-simulation booking system for Plannable Freight.
+        1. Creates a perfect 24-hour demand forecast.
+        2. Generates a static 24-hour toll price vector based on the forecast.
+        3. Re-schedules Plannable Freight HGVs to the cheapest time slot.
+        """
+        print("[STRATEGY] Starting strategic pre-simulation booking...")
+        num_slots_24h = 24 * 4 # 96 slots for 24 hours
+
+        # 1. Create demand forecast from the initial vehicle queue
+        demand_forecast = np.zeros(num_slots_24h)
+        for veh_id, v in self.vehicle_queue.items():
+            # Consider the first 24h of demand for the price list
+            if v['depart'] < 24 * 3600:
+                slot_idx = int(v['depart'] / self.time_slot_duration)
+                if 0 <= slot_idx < num_slots_24h:
+                    demand_forecast[slot_idx] += 1
+        
+        self.initial_demand_profile = demand_forecast.copy() # --- W&B LOGGING ---
+
+        # 2. Generate a simple strategic price vector
+        # High price for peak demand, low for off-peak
+        booking_price_vector = np.full(num_slots_24h, self.MINIMUM_TOLL_PRICE)
+        peak_demand_threshold = np.percentile(demand_forecast, 80) # Top 20% of slots are "peak"
+        off_peak_toll = self.MINIMUM_TOLL_PRICE
+        peak_toll = self.max_toll_value / 2 # A moderate peak price for the static plan
+
+        for i in range(num_slots_24h):
+            if demand_forecast[i] > peak_demand_threshold:
+                booking_price_vector[i] = peak_toll
+
+        # Define off-peak hours (e.g., 10 PM to 5 AM) and ensure they have the lowest toll
+        off_peak_start_slot = 22 * 4 # 10 PM
+        off_peak_end_slot = 5 * 4   # 5 AM
+        booking_price_vector[off_peak_start_slot:] = off_peak_toll
+        booking_price_vector[:off_peak_end_slot] = off_peak_toll
+
+        # 3. Find the cheapest slot and re-schedule Plannable Freight
+        cheapest_slot_idx = np.argmin(booking_price_vector)
+        cheapest_slot_time = cheapest_slot_idx * self.time_slot_duration
+        
+        num_trucks_rescheduled = 0
+        for veh_id, v in self.vehicle_queue.items():
+            if v['persona'] == 'plannable_freight':
+                # Move truck to the start of the cheapest 15-min slot
+                v['depart'] = cheapest_slot_time
+                num_trucks_rescheduled += 1
+        
+        if num_trucks_rescheduled > 0:
+            print(f"[STRATEGY] Re-scheduled {num_trucks_rescheduled} 'Plannable Freight' HGVs to the cheapest slot: {cheapest_slot_idx} ({cheapest_slot_time/3600:.1f}h).")
+            self.needs_resort = True # Critical: The queue must be re-sorted after this
+
+        # --- W&B LOGGING: Capture demand profile AFTER strategic booking ---
+        post_strategic_demand = np.zeros(num_slots_24h)
+        for veh_id, v in self.vehicle_queue.items():
+            if v['depart'] < 24 * 3600:
+                slot_idx = int(v['depart'] / self.time_slot_duration)
+                if 0 <= slot_idx < num_slots_24h:
+                    post_strategic_demand[slot_idx] += 1
+        self.post_strategic_demand_profile = post_strategic_demand
+
     def _parse_emitter_file(self):
-        """Parse the emitter XML file and build the vehicle queue. Assign persona ONCE per vehicle."""
+        """
+        Parse the emitter XML file, build the vehicle queue, and assign personas hierarchically.
+        1. Assigns primary type (HGV vs. Car).
+        2. Assigns a specific sub-persona within that type.
+        3. Overrides the vehicle type (vtype) accordingly.
+        """
         print(f"[EMIT] Parsing emitter file: {self.emitter_file_path}")
         tree = ET.parse(self.emitter_file_path)
         root = tree.getroot()
         vehicle_queue = {}
-        persona_choices = np.random.choice(self.persona_types, size=len(root.findall('.//vehicle')), p=self.persona_shares)
-        for idx, v in enumerate(root.findall('.//vehicle')):
-            veh_id = v.attrib['id']
-            depart = float(v.attrib['depart'])
-            vtype = v.attrib.get('type', 'PKW')
-            route = v.attrib['route']
-            departLane = v.attrib.get('departLane', 'best')
-            departPos = v.attrib.get('departPos', 'random_free')
-            departSpeed = v.attrib.get('departSpeed', 'max')
-            arrivalPos = v.attrib.get('arrivalPos', 'max')
-            persona = persona_choices[idx]
+
+        # --- Hierarchical Persona Assignment ---
+        hgv_personas = {p: d for p, d in self.persona_parameters.items() if d["vtype"] == "Truck"}
+        car_personas = {p: d for p, d in self.persona_parameters.items() if d["vtype"] == "PKW"}
+
+        hgv_total_share = sum(d["share"] for d in hgv_personas.values()) # Should be 0.08
+        car_total_share = sum(d["share"] for d in car_personas.values()) # Should be 0.92
+
+        hgv_sub_shares = [d["share"] / hgv_total_share for d in hgv_personas.values()]
+        car_sub_shares = [d["share"] / car_total_share for d in car_personas.values()]
+
+        hgv_persona_names = list(hgv_personas.keys())
+        car_persona_names = list(car_personas.keys())
+
+        num_vehicles = len(root.findall('.//vehicle'))
+        primary_type_choices = np.random.choice(
+            ["HGV", "Car"],
+            size=num_vehicles,
+            p=[hgv_total_share, car_total_share]
+        )
+
+        for idx, v_xml in enumerate(root.findall('.//vehicle')):
+            veh_id = v_xml.attrib['id']
+            primary_type = primary_type_choices[idx]
+
+            if primary_type == "HGV":
+                persona_name = np.random.choice(hgv_persona_names, p=hgv_sub_shares)
+            else: # Car
+                persona_name = np.random.choice(car_persona_names, p=car_sub_shares)
+
+            persona_data = self.persona_parameters[persona_name]
+            
             vehicle_queue[veh_id] = {
-                'depart': depart,
-                'type': vtype,
-                'route': route,
-                'departLane': departLane,
-                'departPos': departPos,
-                'departSpeed': departSpeed,
-                'arrivalPos': arrivalPos,
-                'persona': persona,
-                'has_shifted': False,  # Only allow one shift
+                'depart': float(v_xml.attrib['depart']),
+                'type': persona_data["vtype"], # Override vtype
+                'route': v_xml.attrib['route'],
+                'departLane': v_xml.attrib.get('departLane', 'best'),
+                'departPos': v_xml.attrib.get('departPos', 'random_free'),
+                'departSpeed': v_xml.attrib.get('departSpeed', 'max'),
+                'arrivalPos': v_xml.attrib.get('arrivalPos', 'max'),
+                'persona': persona_name,
+                'has_shifted': False,
             }
+            self.persona_counts[persona_name] += 1 # --- W&B LOGGING ---
+
         self.vehicle_queue = vehicle_queue
         self.vehicles_to_emit = set(vehicle_queue.keys())
         self.emitted_vehicles = set()
-        print(f"[EMIT] Parsed {len(vehicle_queue)} vehicles from emitter file.")
+        print(f"[EMIT] Parsed and assigned personas for {len(vehicle_queue)} vehicles.")
 
     def _emit_vehicles(self):
         if not self.traci_connected:
