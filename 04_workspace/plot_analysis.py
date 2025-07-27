@@ -240,8 +240,8 @@ def create_comprehensive_analysis_plot(
     fig.suptitle('Comprehensive 24-Hour Traffic Management Analysis: Baseline vs AI Agent',
                  fontsize=18, fontweight='bold', y=0.98)
 
-    plt.tight_layout()
-    plt.subplots_adjust(top=0.94)
+
+    # Save with a fixed DPI and without tight_layout/subplots_adjust to avoid huge images
     plt.savefig(output_file, dpi=300, bbox_inches='tight', facecolor='white')
     plt.close()
 
@@ -366,7 +366,7 @@ def main():
     """Main function to run comprehensive 24-hour analysis."""
     parser = argparse.ArgumentParser(description="Generate and upload analysis plots to W&B.")
     parser.add_argument("--wandb_run_id", type=str, help="W&B run ID to upload artifacts to.")
-    parser.add_argument("--wandb_project", type=str, help="W&B project name.")
+    parser.add_argument("--wandb_project", type=str, default="optimized-rl-traffic-training", help="W&B project name.")
     args = parser.parse_args()
 
     # Initialize W&B if run_id is provided
