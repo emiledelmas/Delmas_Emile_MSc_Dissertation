@@ -67,7 +67,7 @@ class SumoEnv:
         time_slot_duration=300,
         driver_flexibility_prob=0.3,
         max_toll_value=6.0,
-        max_toll_change=3.0,
+        max_toll_change=1.5,
         # MORL parameters
         alpha=1.0,  # Weight for variance reduction (traffic smoothing)
         beta=0.5,  # Increased weight for revenue generation
@@ -76,6 +76,8 @@ class SumoEnv:
         emitter_file_path="ITS/workspace/M50_new_baseline_emitters.emi.xml",  # NEW
         is_baseline_run=False, # NEW: Flag to disable tolling/shifting for baseline runs
         baseline_peak=6000, # NEW: Pass the period-specific baseline peak
+        baseline_variance=2000000, # NEW: Pass the period-specific baseline variance
+        baseline_travel_time=600, # NEW: Pass the period-specific baseline travel time
         plannable_freight_baseline_path=None, # NEW: Path to the baseline for strategic booking
     ):
         """
@@ -143,14 +145,14 @@ class SumoEnv:
                 "schedule_delay_penalty": 13.36,
                 "share": 0.17,  # 17% of PKW vehicles
                 "vtype": "PKW",
-                "logit_sensitivity": 0.6, # Medium: Balances cost against a fixed schedule
+                "logit_sensitivity": 0.65, # Medium-High: More responsive to price
             },
             "price_sensitive_other": {
                 "vot": 9.25,
                 "schedule_delay_penalty": 7.4,
                 "share": 0.53,  # 53% of PKW vehicles
                 "vtype": "PKW",
-                "logit_sensitivity": 0.8, # Highest: Most rational, decision dominated by cost/time
+                "logit_sensitivity": 0.6, # Medium: Softer, more distributed response
             },
         }
         # Create helper lists for efficient random sampling
@@ -256,6 +258,8 @@ class SumoEnv:
         self.emitter_file_path = emitter_file_path
         self.is_baseline_run = is_baseline_run # NEW
         self.baseline_peak = baseline_peak # NEW
+        self.baseline_variance = baseline_variance # NEW
+        self.baseline_travel_time = baseline_travel_time # NEW
         self.plannable_freight_baseline_path = plannable_freight_baseline_path
 
         # --- NEW: Pre-parse routes to identify tollable vehicles ---
@@ -647,103 +651,62 @@ class SumoEnv:
 
     def _calculate_reward(self):
         """
-        Reward: focus on reducing peak slot flow and penalizing excessive tolls.
-        Now configurable for hyperparameter optimization.
+        Reward function - STABLE, NORMALIZED, and BOUNDED.
+        All reward components are calculated as percentages, clipped to prevent explosion,
+        and combined with clear weights.
         """
         if not self.departed_vehicles_log:
             return 0.0
-        # Use pre-filtered tollable departures for reward calculation
+
+        # Aggregate agent's performance for this episode
         departures_per_slot = np.zeros(self.num_time_slots)
         for _, count, slot_idx in self.departed_vehicles_log:
             if 0 <= slot_idx < self.num_time_slots:
                 departures_per_slot[slot_idx] += count
-        total_departures = np.sum(departures_per_slot)
 
-        # --- Peak reduction reward ---
-        baseline_peak = self.baseline_peak
-        # Adjusted default weights to emphasise peak reduction and moderate pricing
-        peak_reduction_weight = getattr(self, 'peak_reduction_weight', 20.0)  # MUCH stronger focus on peak
-        agent_peak = np.max(departures_per_slot) if total_departures > 0 else 0
-        peak_reduction = baseline_peak - agent_peak
+        if np.sum(departures_per_slot) == 0:
+            return 0.0 # No vehicles, no reward
 
-        # --- REWARD FIX: Heavily penalize making the peak worse ---
-        peak_reward = 0
-        if peak_reduction >= 0:
-            # Sharper reward for positive peak reduction
-            peak_reward = (peak_reduction / baseline_peak) * 50 * peak_reduction_weight
-        else:
-            # Asymmetrical and much harsher penalty for making the peak worse
-            # The penalty is squared to punish large increases exponentially
-            penalty_factor = 3.0 # Make penalty 3x stronger than reward
-            peak_reward = ((peak_reduction / baseline_peak) ** 2) * -50 * peak_reduction_weight * penalty_factor
+        agent_peak = np.max(departures_per_slot)
+        agent_variance = np.var(departures_per_slot)
+        agent_avg_travel_time = np.mean(self.all_travel_times) if self.all_travel_times else 0
 
+        # --- 1. Peak Reduction Component ---
+        peak_reduction_pct = (self.baseline_peak - agent_peak) / (self.baseline_peak + 1e-6)
+        # Clip to prevent extreme values. Max penalty is for doubling the peak.
+        peak_reward = np.clip(peak_reduction_pct, -1.0, 1.0)
 
-        # --- Demand variance penalty (with tolerance) ---
-        variance_penalty_weight = getattr(self, 'variance_penalty_weight', 0.2)
-        demand_variance = np.var(departures_per_slot)
-        baseline_variance = getattr(self, 'baseline_variance', 2000000)
-        print(f"[DEBUG] Demand Variance: {demand_variance}, Baseline Variance: {baseline_variance}")
-        variance_increase_ratio = (demand_variance - baseline_variance) / baseline_variance
+        # --- 2. Variance Reduction Component ---
+        variance_reduction_pct = (self.baseline_variance - agent_variance) / (self.baseline_variance + 1e-6)
+        # Clip to prevent extreme values.
+        variance_reward = np.clip(variance_reduction_pct, -1.0, 1.0)
 
-        variance_penalty = 0
-        if variance_increase_ratio > 0.1: # Only penalize if variance is 10% worse than baseline
-            variance_penalty = variance_increase_ratio * variance_penalty_weight
+        # --- 3. Travel Time Component ---
+        travel_time_increase_pct = (agent_avg_travel_time - self.baseline_travel_time) / (self.baseline_travel_time + 1e-6)
+        # This is a penalty, so we take the negative. Clip to max 100% increase penalty.
+        travel_time_penalty = -np.clip(travel_time_increase_pct, 0, 1.0)
 
-        # --- Travel time penalty (with tolerance) ---
-        travel_time_penalty_weight = getattr(self, 'travel_time_penalty_weight', 5.0) # Heavily penalize longer travel times
-        avg_travel_time = np.mean(self.all_travel_times) if self.all_travel_times else 0
-        baseline_travel_time = getattr(self, 'baseline_travel_time', 600)
-        travel_time_increase_ratio = (avg_travel_time - baseline_travel_time) / baseline_travel_time
+        # --- 4. Excessive Toll Penalty ---
+        # Penalize tolls above a certain threshold to encourage reasonable pricing.
+        excessive_toll_threshold = 4.0
+        high_tolls = self.current_toll_profile[self.current_toll_profile > excessive_toll_threshold]
+        toll_penalty = -np.sum((high_tolls - excessive_toll_threshold) / self.max_toll_value) / self.num_time_slots
 
-        travel_time_penalty = 0
-        if travel_time_increase_ratio > 0.05: # Only penalize if travel time is 5% worse
-            travel_time_penalty = travel_time_increase_ratio * travel_time_penalty_weight
+        # --- Final Weighted Reward ---
+        # Weights determine the objective priorities. They should sum to 1.
+        w_peak = 0.2      # 20% of reward is for reducing the peak
+        w_variance = 0.6  # 60% for reducing overall variance (the primary goal)
+        w_travel = 0.1    # 10% for maintaining good travel times
+        w_toll = 0.1      # 10% for avoiding excessive tolls
 
-        # --- Toll Variance Penalty (NEW) ---
-        toll_variance_penalty_weight = getattr(self, 'toll_variance_penalty_weight', 0.7)
-        toll_variance = np.var(self.current_toll_profile)
-        # Penalize high variance in tolls to encourage smoother changes
-        toll_variance_penalty = (toll_variance / 10) * toll_variance_penalty_weight
+        final_reward = (
+            w_peak * peak_reward +
+            w_variance * variance_reward +
+            w_travel * travel_time_penalty +
+            w_toll * toll_penalty
+        )
 
-        # --- Excessive toll penalty ---
-        toll_penalty_weight = getattr(self, 'toll_penalty_weight', 0.5)
-        excessive_toll_threshold = getattr(self, 'excessive_toll_threshold', 4.0) # Increased threshold
-        excessive_toll_penalty = 0.0
-        for toll in self.current_toll_profile:
-            if toll > excessive_toll_threshold:
-                excessive_toll_penalty += (toll - excessive_toll_threshold) ** 2
-        excessive_toll_penalty = min(excessive_toll_penalty, 10.0)
-
-        # --- Shifting reward ---
-        shifted_vehicles = getattr(self, 'total_vehicles_shifted', 0)
-        total_vehicles = len(self.vehicle_queue) if hasattr(self, 'vehicle_queue') and self.vehicle_queue else 1
-        shifting_reward_weight = getattr(self, 'shifting_reward_weight', 0.0)  # REMOVED: No direct reward for shifting
-        shifting_reward = shifting_reward_weight * (shifted_vehicles / total_vehicles)
-
-        # --- Moderate pricing bonus (NEW) ---
-        moderate_pricing_bonus_weight = getattr(self, 'moderate_pricing_bonus_weight', 0.5)
-        moderate_toll_count = np.sum((self.current_toll_profile >= 1.0) & (self.current_toll_profile <= 4.0))
-        total_toll_slots = np.sum(self.current_toll_profile > 0.01)
-        moderate_pricing_bonus = 0
-        if total_toll_slots > 0:
-            moderate_ratio = moderate_toll_count / total_toll_slots
-            moderate_pricing_bonus = moderate_ratio * moderate_pricing_bonus_weight
-
-        # --- Average price deviation penalty (NEW) ---
-        non_zero_tolls = self.current_toll_profile[self.current_toll_profile > 0.01]
-        if len(non_zero_tolls) > 0:
-            avg_toll_price = float(np.mean(non_zero_tolls))
-        else:
-            avg_toll_price = 0.0
-        target_price = getattr(self, 'target_avg_price', 2.5)  # €2.50 target average
-        avg_price_penalty_weight = getattr(self, 'avg_price_penalty_weight', 1.0)
-        price_deviation_ratio = abs(avg_toll_price - target_price) / target_price
-        avg_price_penalty = price_deviation_ratio * avg_price_penalty_weight
-
-        # --- Final reward ---
-        final_reward = peak_reward - variance_penalty - travel_time_penalty - toll_variance_penalty - (toll_penalty_weight * excessive_toll_penalty) - avg_price_penalty + shifting_reward + moderate_pricing_bonus
-
-        # Return unclamped reward for proper learning signal
+        # The final reward is now naturally bounded between approx -1 and 1
         return float(final_reward)
 
     def step(self, action):

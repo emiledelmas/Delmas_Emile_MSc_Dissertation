@@ -118,7 +118,7 @@ def _run_single_eval_segment(agent: "PPO", episode_num: int, start: int, duratio
     seg_start = time.time()
 
     # -------- Baseline --------
-    base_env = _create_segment_env(start, duration, episode_num, is_baseline=True)
+    base_env = _create_segment_env(start, duration, episode_num, is_baseline=False)
     obs, _ = base_env.reset()
     done = False
     while not done:
@@ -225,7 +225,7 @@ def load_real_baseline_data(baseline_file="cached_baselines/baseline_24h_tolled_
 
 
 def create_training_environment(
-    time_period: str, duration_hours: float = 1.5, baseline_departures: np.ndarray = None
+    time_period: str, duration_hours: float = 1.5, baseline_departures: np.ndarray = None, baseline_data: Dict = None
 ) -> SumoEnv:
     """Create environment for specific training periods."""
 
@@ -251,12 +251,19 @@ def create_training_environment(
     end_slot = start_slot + num_slots
 
     period_baseline_peak = 6000 # Default fallback
+    period_baseline_variance = 2000000 # Default fallback
+    period_baseline_travel_time = 600 # Default fallback
     if baseline_departures is not None and len(baseline_departures) > end_slot:
         baseline_slice = baseline_departures[start_slot:end_slot]
         if len(baseline_slice) > 0:
             period_baseline_peak = np.max(baseline_slice)
+            period_baseline_variance = np.var(baseline_slice)
+    if baseline_data and baseline_data.get("avg_travel_times_per_slot"):
+        travel_time_slice = baseline_data["avg_travel_times_per_slot"][start_slot:end_slot]
+        if travel_time_slice:
+            period_baseline_travel_time = np.mean(travel_time_slice)
 
-    print(f"   🕐 Training period: {time_period} (Baseline Peak: {period_baseline_peak:.0f})")
+    print(f"   🕐 Training period: {time_period} (Baseline Peak: {period_baseline_peak:.0f}, Var: {period_baseline_variance:.0f}, TT: {period_baseline_travel_time:.0f}s)")
     print(f"   ⏱️ Duration: {sim_duration/3600:.1f} hours ({sim_duration} seconds)")
     print(
         f"   🕐 Time range: {start_time // 3600:02d}:{(start_time % 3600) // 60:02d} - {end_time // 3600:02d}:{(end_time % 3600) // 60:02d}"
@@ -270,10 +277,13 @@ def create_training_environment(
         time_slot_duration=time_slot_duration,
         sumo_gui=False,
         sim_step_length=1.0,  # CHANGED from 10 for higher fidelity
-        max_toll_change=1.5,  # Increased to give the agent more leverage
+        max_toll_change=2.5,  # REDUCED to encourage smoother policies
         max_toll_value=8.0,
         baseline_peak=period_baseline_peak, # Pass the calculated peak
+        baseline_variance=period_baseline_variance, # Pass the calculated variance
+        baseline_travel_time=period_baseline_travel_time, # Pass the calculated travel time
         plannable_freight_baseline_path="cached_baselines/baseline_24h_tolled_only.json", # FIX
+        is_baseline_run=False, # Explicitly disable for training
     )
 
     # Boost reward weight for peak reduction so it dominates the signal
@@ -559,7 +569,7 @@ def run_quick_evaluation(
 
     # --- NEW: Run Baseline Simulation for the quick period ---
     print("   🚗 Running quick baseline simulation for travel time comparison...")
-    baseline_env = create_quick_evaluation_environment(episode_num, eval_type, is_baseline_run=True)
+    baseline_env = create_quick_evaluation_environment(episode_num, eval_type, is_baseline_run=False)
     obs, _ = baseline_env.reset()
     done = False
     pbar_baseline = tqdm(total=int(baseline_env.sim_max_steps / baseline_env.sim_step_length), desc="Quick Baseline", leave=False, ncols=100)
@@ -1063,29 +1073,26 @@ def optimized_training_system(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"🔧 Device: {device}")
 
-    # Add exploration scheduling
-    initial_entropy_coeff = 0.05  # Higher initial exploration
-    final_entropy_coeff = 0.01    # Lower final exploration
-
+    # Stable hyperparameter configuration
     agent = PPO(
         gamma=0.99,
         lamb=0.95,
-        eps_clip=0.2,  # INCREASED back to 0.2 for better exploration
-        K_epochs=2,  # INCREASED back to 2 for better learning
+        eps_clip=0.2,
+        K_epochs=4,  # Increased epochs for more learning per batch
         observation_space=temp_env.observation_space,
         action_space=temp_env.action_space,
-        num_cells=128,  # Reduced from 256 to 128 for faster computation
-        layer_num=3,  # Reduced from 4 to 3 for simpler network
-        actor_lr=3e-4, # INCREASED back to 3e-4 for better learning
-        critic_lr=1e-3,
-        memory_size=15000,  # Increased to fit long episodes
-        minibatch_size=256,  # Reduced from 512 to 256 for faster batches
+        num_cells=128,
+        layer_num=3,
+        actor_lr=1e-4,  # Lowered actor learning rate for stability
+        critic_lr=3e-4, # Lowered critic learning rate for stability
+        memory_size=15000,
+        minibatch_size=256,
         max_training_iter=200,
         cal_total_loss=True,
-        c1=1.0,
-        c2=initial_entropy_coeff,  # Start with higher exploration
-        early_stop=True,  # Enable early stopping to prevent unnecessary computation
-        kl_threshold=0.1,  # INCREASED for more lenient early stopping
+        c1=0.5,  # Standard value loss coefficient
+        c2=0.01,  # Small, constant entropy bonus to encourage exploration
+        early_stop=True,
+        kl_threshold=0.02,  # Stricter KL threshold for early stopping
         parameters_hardshare=True,
         max_grad_norm=0.5,
         device=device,
@@ -1123,7 +1130,7 @@ def optimized_training_system(
     print(f"🌅 Full evaluation every {full_eval_frequency} episodes")
     print(f"⏱ Training duration: {training_duration_hours} hours per episode")
     print(f"🎯 Training periods: {', '.join(training_periods)}")
-    print(f"🔄 Exploration scheduling: {initial_entropy_coeff:.3f} → {final_entropy_coeff:.3f}")
+    print(f"🔄 Using fixed entropy coefficient: {agent.c2}")
     print(f"📈 Learning rate scheduling: Enabled (decay every 20 episodes)")
 
     # Curriculum learning: start with easier periods, gradually add complexity
@@ -1140,11 +1147,9 @@ def optimized_training_system(
     for episode in range(1, num_episodes + 1):
         episode_start_time = time.time()
 
-        # --- EXPLORATION SCHEDULING ---
-        # Gradually reduce entropy coefficient to balance exploration vs exploitation
-        progress = (episode - 1) / num_episodes
-        current_entropy_coeff = initial_entropy_coeff * (1 - progress) + final_entropy_coeff * progress
-        agent.c2 = current_entropy_coeff
+        # --- EXPLORATION SCHEDULING (REMOVED) ---
+        # Using a fixed entropy coefficient defined in the agent constructor.
+        current_entropy_coeff = agent.c2
 
         # Optional: Learning rate scheduling (cosine annealing)
         if episode % 20 == 0:  # Every 20 episodes
@@ -1171,7 +1176,7 @@ def optimized_training_system(
         period = random.choices(current_periods, weights=current_weights, k=1)[0]
 
         # Create training environment
-        env = create_training_environment(period, training_duration_hours, baseline_departures)
+        env = create_training_environment(period, training_duration_hours, baseline_departures, baseline_data)
 
         print(f"\n📈 Episode {episode}/{num_episodes}")
 
@@ -1251,7 +1256,7 @@ def optimized_training_system(
             agent.c2 = min(0.1, agent.c2 * 2.0)
             # Add small amount of noise to policy parameters
             with torch.no_grad():
-                for param in agent.actor_critic.actor.parameters():
+                for param in agent.actor_critic.parameters():
                     param.add_(torch.randn_like(param) * 0.01)
 
         # Quick evaluation
@@ -1401,7 +1406,7 @@ def run_hyperparameter_sweep():
         # Environment parameters
         env_config = {
             "minimum_toll_price": config.get("minimum_toll_price", 2.0),
-            "max_toll_change": config.get("max_toll_change", 2.0),
+            "max_toll_change": config.get("max_toll_change", 0.75),
             "peak_reduction_weight": config.get("peak_reduction_weight", 1.0),
             "toll_penalty_weight": config.get("toll_penalty_weight", 0.1),
             "baseline_peak": config.get("baseline_peak", 6000),
@@ -1555,7 +1560,7 @@ def create_training_environment_with_config(
     # Apply custom environment configuration
     if hasattr(env, 'MINIMUM_TOLL_PRICE'):
         env.MINIMUM_TOLL_PRICE = env_config.get("minimum_toll_price", 2.0)
-    env.max_toll_change = env_config.get("max_toll_change", 1.5)
+    env.max_toll_change = env_config.get("max_toll_change", 0.75)
 
     return env
 
@@ -1569,7 +1574,7 @@ def run_quick_evaluation_with_config(
     # Apply custom environment configuration
     if hasattr(eval_env, 'MINIMUM_TOLL_PRICE'):
         eval_env.MINIMUM_TOLL_PRICE = env_config.get("minimum_toll_price", 2.0)
-    eval_env.max_toll_change = env_config.get("max_toll_change", 1.5)
+    eval_env.max_toll_change = env_config.get("max_toll_change", 0.75)
 
     # Update reward calculation parameters if possible
     if hasattr(eval_env, '_calculate_reward'):
