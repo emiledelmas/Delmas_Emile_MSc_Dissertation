@@ -8,7 +8,7 @@ from gymnasium import spaces
 from typing import Dict
 from collections import defaultdict
 import xml.etree.ElementTree as ET
-import json # Added for loading baseline data
+import json  # Added for loading baseline data
 
 # --- CONSTANTS ---
 MAX_TIME_SLOTS = 96  # Based on a 24-hour day with 15-minute slots (24 * 4)
@@ -67,18 +67,19 @@ class SumoEnv:
         time_slot_duration=300,
         driver_flexibility_prob=0.3,
         max_toll_value=6.0,
-        max_toll_change=1.5,
+        max_toll_change=1,
         # MORL parameters
         alpha=1.0,  # Weight for variance reduction (traffic smoothing)
         beta=0.5,  # Increased weight for revenue generation
         gamma=0.1,  # Penalty for excessive tolls
         revenue_per_vehicle=1.0,  # Revenue per vehicle per unit toll
         emitter_file_path="ITS/workspace/M50_new_baseline_emitters.emi.xml",  # NEW
-        is_baseline_run=False, # NEW: Flag to disable tolling/shifting for baseline runs
-        baseline_peak=6000, # NEW: Pass the period-specific baseline peak
-        baseline_variance=2000000, # NEW: Pass the period-specific baseline variance
-        baseline_travel_time=600, # NEW: Pass the period-specific baseline travel time
-        plannable_freight_baseline_path=None, # NEW: Path to the baseline for strategic booking
+        is_baseline_run=False,  # NEW: Flag to disable tolling/shifting for baseline runs
+        baseline_peak=6000,  # NEW: Pass the period-specific baseline peak
+        baseline_variance=2000000,  # NEW: Pass the period-specific baseline variance
+        baseline_travel_time=600,  # NEW: Pass the period-specific baseline travel time
+        plannable_freight_baseline_path=None,  # NEW: Path to the baseline for strategic booking
+        enable_strategic_shifting=True,
     ):
         """
         Initialize the SUMO environment with multi-objective capabilities.
@@ -93,12 +94,17 @@ class SumoEnv:
         self.port = base_port + random.randint(0, 100) + int(time.time()) % 1000
 
         self.toll_edge_ids = toll_edge_ids if toll_edge_ids else []
+        assert sim_step_length is not None, (
+            "FATAL: sim_step_length cannot be None. Check the function in your training script that calls SumoEnv()."
+        )
         self.sim_step_length = float(sim_step_length)  # Now defaults to 1.0
         self.sim_max_steps = int(sim_max_steps)
         self.start_time_seconds = int(start_time_seconds)
         self.seed = str(seed)
         self.current_sim_step = 0
         self.departed_vehicles_log = []
+
+        self.enable_strategic_shifting = enable_strategic_shifting
 
         self.processed_vehicle_ids = set()
         self.vehicle_counter = 0
@@ -109,53 +115,104 @@ class SumoEnv:
         self.max_toll_change = float(max_toll_change)
 
         # Advanced Persona Parameters (Utility-Based Model)
+        # In __init__ of SumoEnv
+
+        # This introduces realistic diversity in driver preferences.
+        # self.persona_parameters = {
+        #     # --- HGV Personas ---
+        #     "plannable_freight": {
+        #         "vot": 6.09,
+        #         "schedule_delay_penalty": 0.1,
+        #         "share": 0.70,
+        #         "vtype": "LKW",
+        #         "logit_sensitivity": 0.2,
+        #     },
+        #     "time_critical_freight": {
+        #         "vot": 30.20,
+        #         "schedule_delay_penalty": 1000.0,
+        #         "share": 0.30,
+        #         "vtype": "LKW",
+        #         "logit_sensitivity": 0.1,
+        #     },
+        #     "habitual_driver": {
+        #         "vot": 0.00,
+        #         "schedule_delay_penalty": 1000.0,
+        #         "share": 0.10,
+        #         "vtype": "PKW",
+        #         "shift_sensitivity": 0.001,  # Extremely insensitive to savings
+        #     },
+        #     "business_stressed_driver": {
+        #         "vot": 30.20,
+        #         "schedule_delay_penalty": 0.76,
+        #         "share": 0.20,
+        #         "vtype": "PKW",
+        #         "shift_sensitivity": 0.05,  # Low sensitivity (5% shift per €1 saving)
+        #     },
+        #     "pragmatic_commuter": {
+        #         "vot": 10.28,
+        #         "schedule_delay_penalty": 0.13,
+        #         "share": 0.17,
+        #         "vtype": "PKW",
+        #         "shift_sensitivity": 0.15,  # Medium sensitivity (15% shift per €1 saving)
+        #     },
+        #     "price_sensitive_other": {
+        #         "vot": 9.25,
+        #         "schedule_delay_penalty": 0.06,
+        #         "share": 0.53,
+        #         "vtype": "PKW",
+        #         "shift_sensitivity": 0.25,  # High sensitivity (25% shift per €1 saving)
+        #     },
+        # }
+
         self.persona_parameters = {
-            # --- HGV Personas (for LKW vehicles from emitter file) ---
+            # --- HGV Personas ---
             "plannable_freight": {
                 "vot": 6.09,
                 "schedule_delay_penalty": 0.1,
-                "share": 0.70,  # 70% of LKW vehicles
+                "share": 0.70,
                 "vtype": "LKW",
-                "logit_sensitivity": 0.2, # Very Low: Decision is strategic & long-term
             },
             "time_critical_freight": {
                 "vot": 30.20,
                 "schedule_delay_penalty": 1000.0,
-                "share": 0.30,  # 30% of LKW vehicles
+                "share": 0.30,
                 "vtype": "LKW",
-                "logit_sensitivity": 0.1, # Extremely Low: Dominated by unobserved cost of failure
             },
-            # --- Car Personas (for PKW vehicles from emitter file) ---
             "habitual_driver": {
                 "vot": 0.00,
                 "schedule_delay_penalty": 1000.0,
-                "share": 0.10,  # 10% of PKW vehicles (control group)
+                "share": 0.10,
                 "vtype": "PKW",
-                "logit_sensitivity": 1.0, # Set to 1.0 for high sensitivity to penalties.
+                "logit_lambda": 1.0,
+                "max_response_fraction": 0.30,
             },
             "business_stressed_driver": {
                 "vot": 30.20,
-                "schedule_delay_penalty": 60.40,
-                "share": 0.20,  # 20% of PKW vehicles
+                "schedule_delay_penalty": 0.76,
+                "share": 0.20,
                 "vtype": "PKW",
-                "logit_sensitivity": 0.3, # Low: Dominated by high unobserved cost of being late
+                "logit_lambda": 0.1,
+                "max_response_fraction": 0.30,  # Only 10% are attentive
             },
             "pragmatic_commuter": {
                 "vot": 10.28,
-                "schedule_delay_penalty": 13.36,
-                "share": 0.17,  # 17% of PKW vehicles
+                "schedule_delay_penalty": 0.13,
+                "share": 0.17,
                 "vtype": "PKW",
-                "logit_sensitivity": 0.65, # Medium-High: More responsive to price
+                "logit_lambda": 0.05,
+                "max_response_fraction": 0.35,  # 15% are attentive
             },
             "price_sensitive_other": {
                 "vot": 9.25,
-                "schedule_delay_penalty": 7.4,
-                "share": 0.53,  # 53% of PKW vehicles
+                "schedule_delay_penalty": 0.06,
+                "share": 0.53,
                 "vtype": "PKW",
-                "logit_sensitivity": 0.6, # Medium: Softer, more distributed response
+                "logit_lambda": 0.05,
+                "max_response_fraction": 0.50,  # 20% are attentive and looking for deals
             },
         }
-        # Create helper lists for efficient random sampling
+        self.recent_average_travel_time = baseline_travel_time
+
         self.persona_types = list(self.persona_parameters.keys())
         self.persona_shares = [p["share"] for p in self.persona_parameters.values()]
 
@@ -204,9 +261,14 @@ class SumoEnv:
         # Define action and observation spaces
         # Action space is now the CHANGE in toll price for current and next slot
         self.action_space = spaces.Box(
-            low=-self.max_toll_change, high=self.max_toll_change, shape=(2,), dtype=np.float32
+            low=-self.max_toll_change,
+            high=self.max_toll_change,
+            shape=(2,),
+            dtype=np.float32,
         )
-        print(f"   🎯 Action space: toll change ±{self.max_toll_change:.1f} (current & next slot)")
+        print(
+            f"   🎯 Action space: toll change ±{self.max_toll_change:.1f} (current & next slot)"
+        )
 
         # Observation space has a FIXED size to handle variable episode durations
         self.observation_space = spaces.Box(
@@ -240,9 +302,12 @@ class SumoEnv:
             "warn",
             "--eager-insert",
             # --- NEW: Enable detailed outputs for analysis ---
-            "--tripinfo-output", f"generated_outputs/tripinfo_{self.port}.xml",
-            "--edgedata-output", f"generated_outputs/edgedata_{self.port}.xml",
-            "--mesosim", "true",
+            # "--tripinfo-output",
+            # f"generated_outputs/tripinfo_{self.port}.xml",
+            # "--edgedata-output",
+            # f"generated_outputs/edgedata_{self.port}.xml",
+            "--mesosim",
+            "true",
         ]
 
         self.sumo_process = None
@@ -256,10 +321,10 @@ class SumoEnv:
         self.revenue_per_vehicle = revenue_per_vehicle
 
         self.emitter_file_path = emitter_file_path
-        self.is_baseline_run = is_baseline_run # NEW
-        self.baseline_peak = baseline_peak # NEW
-        self.baseline_variance = baseline_variance # NEW
-        self.baseline_travel_time = baseline_travel_time # NEW
+        self.is_baseline_run = is_baseline_run  # NEW
+        self.baseline_peak = baseline_peak  # NEW
+        self.baseline_variance = baseline_variance  # NEW
+        self.baseline_travel_time = baseline_travel_time  # NEW
         self.plannable_freight_baseline_path = plannable_freight_baseline_path
 
         # --- NEW: Pre-parse routes to identify tollable vehicles ---
@@ -309,16 +374,20 @@ class SumoEnv:
                     route_files_str = additional_files_str
 
             if not route_files_str:
-                print("   - ⚠ Warning: No <route-files> or <additional-files> found in config.")
+                print(
+                    "   - ⚠ Warning: No <route-files> or <additional-files> found in config."
+                )
                 return {}
 
-            all_files = [f.strip() for f in route_files_str.split(',')]
+            all_files = [f.strip() for f in route_files_str.split(",")]
 
             # Filter for files that are likely to contain routes
-            route_files = [f for f in all_files if f.endswith(('.rou.xml', '.rou'))]
+            route_files = [f for f in all_files if f.endswith((".rou.xml", ".rou"))]
 
             if not route_files:
-                print(f"   - ⚠ Warning: No route files (.rou.xml) found in config strings: {all_files}")
+                print(
+                    f"   - ⚠ Warning: No route files (.rou.xml) found in config strings: {all_files}"
+                )
                 return {}
 
             for route_file in route_files:
@@ -334,14 +403,22 @@ class SumoEnv:
                         if NORTH_TOLL_EDGE_ID in edges:
                             route_cache[route_id] = True
                 else:
-                    print(f"   - ⚠ Warning: Route file not found at resolved path: {full_route_path}")
+                    print(
+                        f"   - ⚠ Warning: Route file not found at resolved path: {full_route_path}"
+                    )
 
         except Exception as e:
-            print(f"⚠  Warning: Could not parse route files to identify tollable vehicles: {e}")
+            print(
+                f"⚠  Warning: Could not parse route files to identify tollable vehicles: {e}"
+            )
 
         if not route_cache:
-            print("   - ⚠ No tollable routes found. This may be expected or indicate a configuration issue.")
-            print(f"   - Searched for edge '{NORTH_TOLL_EDGE_ID}' in route files specified in {self.sumo_cfg_file}")
+            print(
+                "   - ⚠ No tollable routes found. This may be expected or indicate a configuration issue."
+            )
+            print(
+                f"   - Searched for edge '{NORTH_TOLL_EDGE_ID}' in route files specified in {self.sumo_cfg_file}"
+            )
 
         print(f"   ✅ Found {len(route_cache)} tollable routes.")
         return route_cache
@@ -405,7 +482,9 @@ class SumoEnv:
             if self.traci_connected:
                 self.close()
             if not self.start_sumo():
-                print("CRITICAL: Failed to start SUMO for the first time. Cannot proceed.")
+                print(
+                    "CRITICAL: Failed to start SUMO for the first time. Cannot proceed."
+                )
                 return np.full(self.observation_space.shape, -1.0), {}
             self.is_first_reset = False
         else:
@@ -422,8 +501,9 @@ class SumoEnv:
                 if not self.start_sumo():
                     return np.full(self.observation_space.shape, -1.0), {}
 
-        self._parse_emitter_file()
-        if not self.is_baseline_run:
+        self.vehicle_queue = self._parse_emitter_file()
+
+        if self.enable_strategic_shifting and not self.is_baseline_run:
             self._strategic_booking_pre_simulation()
         self._has_stepped = False
         if not self.traci_connected:
@@ -443,7 +523,18 @@ class SumoEnv:
             self.traci_connected = False
             return np.full(self.observation_space.shape, -1.0), {}
         self.current_sim_step = self.start_time_seconds
-        print(f"   🔄 Reset: SUMO time synchronized to {self.current_sim_step}s ({self.current_sim_step/3600:.1f}h)")
+        print(
+            f"   🔄 Reset: SUMO time synchronized to {self.current_sim_step}s ({self.current_sim_step / 3600:.1f}h)"
+        )
+        sim_end_time = self.start_time_seconds + self.sim_max_steps
+        self.vehicles_to_emit = {
+            veh_id
+            for veh_id, v_data in self.vehicle_queue.items()
+            if self.start_time_seconds <= v_data["depart"] < sim_end_time
+        }
+        print(
+            f"[RESET] Filtered to {len(self.vehicles_to_emit)} vehicles for the current time window."
+        )
         self.departed_vehicles_log = []  # Clear log at reset
         self.processed_vehicle_ids.clear()
         self.vehicle_counter = 0
@@ -464,6 +555,19 @@ class SumoEnv:
         self.all_travel_times = []
         self.edge_speeds = defaultdict(list)
         self.queue_lengths = defaultdict(list)
+        self.vehicles_to_emit = set(self.vehicle_queue.keys())
+        self.emitted_vehicles = set()
+        self.departed_vehicles_log = []
+        self.processed_vehicle_ids = set()
+        self.all_travel_times = []
+        self.current_toll_profile = np.zeros(self.num_time_slots)
+        self.current_sim_step = self.start_time_seconds
+        self._has_stepped = False
+        self.emitted_vehicles = set()
+        self.departed_vehicles_log = []
+        self.current_sim_step = self.start_time_seconds
+        self.needs_resort = False  # Ensure this is reset
+        self.emit_index = 0  # Explic
 
         # --- NEW: Reset W&B logging data ---
         # --- PERFORMANCE: Only reset if we have cached data (first episode does full parsing) ---
@@ -473,7 +577,7 @@ class SumoEnv:
             self.persona_counts = defaultdict(int)
             # Re-count personas from cached data
             for v in self.vehicle_queue.values():
-                self.persona_counts[v['persona']] += 1
+                self.persona_counts[v["persona"]] += 1
 
         if self.is_baseline_run:
             # Ensure these attributes exist for baseline runs
@@ -504,69 +608,94 @@ class SumoEnv:
             try:
                 tree = ET.parse(tripinfo_file)
                 root = tree.getroot()
-                for trip in root.findall('tripinfo'):
-                    self.all_travel_times.append(float(trip.get('duration')))
+                for trip in root.findall("tripinfo"):
+                    self.all_travel_times.append(float(trip.get("duration")))
             except ET.ParseError as e:
                 print(f"⚠️  Warning: Could not parse {tripinfo_file}: {e}")
-
 
         # Parse edgedata for speed analysis
         if os.path.exists(edgedata_file):
             try:
                 tree = ET.parse(edgedata_file)
                 root = tree.getroot()
-                for interval in root.findall('interval'):
-                    end_time = float(interval.get('end'))
-                    for edge in interval.findall('edge'):
-                        edge_id = edge.get('id')
-                        speed_str = edge.get('speed')
+                for interval in root.findall("interval"):
+                    end_time = float(interval.get("end"))
+                    for edge in interval.findall("edge"):
+                        edge_id = edge.get("id")
+                        speed_str = edge.get("speed")
                         if speed_str is not None:
-                            self.edge_speeds[edge_id].append((end_time, float(speed_str)))
+                            self.edge_speeds[edge_id].append(
+                                (end_time, float(speed_str))
+                            )
             except ET.ParseError as e:
                 print(f"⚠️  Warning: Could not parse {edgedata_file}: {e}")
 
     def _get_state(self):
         """
         Constructs the observation state vector for the RL agent.
+        This version is robust against corrupted or empty data.
         """
-        # Observation component 1: Current toll profile
+        # --- Component 1: Current Tolls (Already Safe) ---
         current_tolls = self.current_toll_profile / self.max_toll_value
         padded_tolls = np.zeros(MAX_TIME_SLOTS)
         padded_tolls[: len(current_tolls)] = current_tolls
+        # Sanity check for tolls
+        if not np.all(np.isfinite(padded_tolls)):
+            print(" [STATE] WARNING: NaN or inf found in padded_tolls. Resetting.")
+            padded_tolls = np.zeros(MAX_TIME_SLOTS)
 
-        # Observation component 2: Historical demand from completed slots
-        historical_demand = np.zeros(self.num_time_slots)
-        if self.departed_vehicles_log:
-            # Aggregate departures per slot (log now contains pre-filtered tollable counts)
-            departures_per_slot = np.zeros(self.num_time_slots)
-            for _, count, slot_idx in self.departed_vehicles_log:
-                if 0 <= slot_idx < self.num_time_slots:
-                    departures_per_slot[slot_idx] += count
-
-            # Normalize and fill the historical demand part of the state
-            max_departures = (
-                np.max(departures_per_slot) if np.max(departures_per_slot) > 0 else 1.0
-            )
-            historical_demand = departures_per_slot / max_departures
-
+        # --- Component 2: Historical Demand (Needs to be Bulletproof) ---
         padded_demand = np.zeros(MAX_TIME_SLOTS)
-        padded_demand[: len(historical_demand)] = historical_demand
+        try:
+            if self.departed_vehicles_log:
+                departures_per_slot = np.zeros(self.num_time_slots)
+                for _, count, slot_idx in self.departed_vehicles_log:
+                    # Ensure count is a valid number before adding
+                    if np.isfinite(count) and 0 <= slot_idx < self.num_time_slots:
+                        departures_per_slot[slot_idx] += count
 
-        # Observation component 3: Current simulation time (normalized)
-        current_slot_index = (
-            [int(self.current_sim_step / self.time_slot_duration) / self.num_time_slots]
-            if self.num_time_slots > 0
-            else [0.0]
-        )
+                # Normalize, guarding against division by zero or invalid max value
+                max_departures = np.max(departures_per_slot)
+                if np.isfinite(max_departures) and max_departures > 0:
+                    historical_demand = departures_per_slot / max_departures
+                    padded_demand[: len(historical_demand)] = historical_demand
+                # If max_departures is 0 or NaN, padded_demand remains all zeros, which is safe.
+        except Exception as e:
+            print(
+                f" [STATE] ERROR: Could not compute historical demand due to: {e}. Defaulting to zeros."
+            )
+            padded_demand = np.zeros(MAX_TIME_SLOTS)  # Failsafe
 
-        # Combine all components into a single state vector
+        # Sanity check for demand
+        if not np.all(np.isfinite(padded_demand)):
+            print(
+                " [STATE] WARNING: NaN or inf found in padded_demand after calculation. Resetting."
+            )
+            padded_demand = np.zeros(MAX_TIME_SLOTS)
+
+        # --- Component 3: Current Time (Already Safe) ---
+        current_slot_index_normalized = 0.0
+        if self.num_time_slots > 0:
+            current_slot_index_normalized = (
+                int(self.current_sim_step / self.time_slot_duration)
+                / self.num_time_slots
+            )
+
+        # --- Combine and Final Check ---
         state = np.concatenate(
             [
                 padded_tolls,
                 padded_demand,
-                np.array(current_slot_index, dtype=np.float32),
+                np.array([current_slot_index_normalized], dtype=np.float32),
             ]
         ).astype(np.float32)
+
+        # The ultimate safety net
+        if not np.all(np.isfinite(state)):
+            print(
+                " [STATE] FATAL: Final state vector contains NaN or inf. Replacing with zeros."
+            )
+            state = np.zeros_like(state)
 
         return state
 
@@ -611,13 +740,15 @@ class SumoEnv:
         ]
 
         # --- NEW: Add detailed analysis data to the output ---
-        percentile_95_travel_time = np.percentile(self.all_travel_times, 95) if self.all_travel_times else 0
+        percentile_95_travel_time = (
+            np.percentile(self.all_travel_times, 95) if self.all_travel_times else 0
+        )
 
         # --- NEW: Aggregate persona shifting data for W&B ---
         persona_shift_counts = defaultdict(int)
         for decision in self.persona_decision_log:
-            if decision['shifted']:
-                persona_shift_counts[decision['persona']] += 1
+            if decision["shifted"]:
+                persona_shift_counts[decision["persona"]] += 1
 
         return {
             "total_departures": total_departures,
@@ -644,77 +775,224 @@ class SumoEnv:
                 "persona_counts": dict(self.persona_counts),
                 "persona_shift_counts": dict(persona_shift_counts),
                 "persona_decision_log": self.persona_decision_log,
-                "plannable_freight_initial_demand": self.plannable_freight_initial_demand.tolist(),
-                "plannable_freight_post_strategic_demand": self.plannable_freight_post_strategic_demand.tolist(),
-            }
+                # "plannable_freight_initial_demand": self.plannable_freight_initial_demand.tolist(),
+                # "plannable_freight_post_strategic_demand": self.plannable_freight_post_strategic_demand.tolist(),
+            },
         }
 
     def _calculate_reward(self):
         """
-        Reward function - STABLE, NORMALIZED, and BOUNDED.
-        All reward components are calculated as percentages, clipped to prevent explosion,
-        and combined with clear weights.
+        Reward function - Final bulletproof version.
+        Handles the catastrophic "no arrivals" scenario gracefully.
         """
         if not self.departed_vehicles_log:
             return 0.0
 
-        # Aggregate agent's performance for this episode
         departures_per_slot = np.zeros(self.num_time_slots)
         for _, count, slot_idx in self.departed_vehicles_log:
             if 0 <= slot_idx < self.num_time_slots:
                 departures_per_slot[slot_idx] += count
 
         if np.sum(departures_per_slot) == 0:
-            return 0.0 # No vehicles, no reward
+            return 0.0
 
         agent_peak = np.max(departures_per_slot)
         agent_variance = np.var(departures_per_slot)
-        agent_avg_travel_time = np.mean(self.all_travel_times) if self.all_travel_times else 0
 
-        # --- 1. Peak Reduction Component ---
-        peak_reduction_pct = (self.baseline_peak - agent_peak) / (self.baseline_peak + 1e-6)
-        # Clip to prevent extreme values. Max penalty is for doubling the peak.
+        # --- THIS IS THE FINAL, CORRECTED LOGIC FOR TRAVEL TIME ---
+
+        # First, filter for valid, finite travel times
+        valid_travel_times = [
+            t for t in self.all_travel_times if np.isfinite(t) and t >= 0
+        ]
+
+        # Check if ANY vehicles arrived.
+        if len(valid_travel_times) > 0:
+            agent_avg_travel_time = np.mean(valid_travel_times)
+            travel_time_increase_pct = (
+                agent_avg_travel_time - self.baseline_travel_time
+            ) / (self.baseline_travel_time + 1e-6)
+            # A penalty for increased travel time, capped at -1 (for a 100% or more increase)
+            travel_time_penalty = -np.clip(travel_time_increase_pct, 0, 1.0)
+        else:
+            # If ZERO vehicles arrived, this is a catastrophic failure.
+            # Assign the maximum possible penalty for the travel time component.
+            print(
+                "  [REWARD] CATASTROPHE: No vehicles arrived. Assigning max travel time penalty."
+            )
+            travel_time_penalty = -1.0
+
+        # --- END OF TRAVEL TIME FIX ---
+
+        peak_reduction_pct = (self.baseline_peak - agent_peak) / (
+            self.baseline_peak + 1e-6
+        )
         peak_reward = np.clip(peak_reduction_pct, -1.0, 1.0)
 
-        # --- 2. Variance Reduction Component ---
-        variance_reduction_pct = (self.baseline_variance - agent_variance) / (self.baseline_variance + 1e-6)
-        # Clip to prevent extreme values.
+        variance_reduction_pct = (self.baseline_variance - agent_variance) / (
+            self.baseline_variance + 1e-6
+        )
         variance_reward = np.clip(variance_reduction_pct, -1.0, 1.0)
 
-        # --- 3. Travel Time Component ---
-        travel_time_increase_pct = (agent_avg_travel_time - self.baseline_travel_time) / (self.baseline_travel_time + 1e-6)
-        # This is a penalty, so we take the negative. Clip to max 100% increase penalty.
-        travel_time_penalty = -np.clip(travel_time_increase_pct, 0, 1.0)
-
-        # --- 4. Excessive Toll Penalty ---
-        # Penalize tolls above a certain threshold to encourage reasonable pricing.
         excessive_toll_threshold = 4.0
-        high_tolls = self.current_toll_profile[self.current_toll_profile > excessive_toll_threshold]
-        toll_penalty = -np.sum((high_tolls - excessive_toll_threshold) / self.max_toll_value) / self.num_time_slots
-
-        # --- Final Weighted Reward ---
-        # Weights determine the objective priorities. They should sum to 1.
-        w_peak = 0.2      # 20% of reward is for reducing the peak
-        w_variance = 0.6  # 60% for reducing overall variance (the primary goal)
-        w_travel = 0.1    # 10% for maintaining good travel times
-        w_toll = 0.1      # 10% for avoiding excessive tolls
-
-        final_reward = (
-            w_peak * peak_reward +
-            w_variance * variance_reward +
-            w_travel * travel_time_penalty +
-            w_toll * toll_penalty
+        high_tolls = self.current_toll_profile[
+            self.current_toll_profile > excessive_toll_threshold
+        ]
+        toll_penalty = (
+            (
+                -np.sum((high_tolls - excessive_toll_threshold) / self.max_toll_value)
+                / self.num_time_slots
+            )
+            if self.num_time_slots > 0
+            else 0
         )
 
-        # The final reward is now naturally bounded between approx -1 and 1
+        w_peak = 0.2
+        w_variance = 0.6
+        w_travel = 0.1
+        w_toll = 0.1
+
+        final_reward = (
+            w_peak * peak_reward
+            + w_variance * variance_reward
+            + w_travel * travel_time_penalty  # Use the now-guaranteed-finite penalty
+            + w_toll * toll_penalty
+        )
+
+        # The final safety net is still good practice, but shouldn't be triggered for this issue anymore.
+        if not np.isfinite(final_reward):
+            print(f"⚠️ WARNING: Final reward is not finite ({final_reward}).")
+            return -10.0
+
         return float(final_reward)
+
+    def _apply_agent_action(self, action, current_slot_idx):
+        """
+        Updates the main toll profile based on the agent's action.
+        This version correctly uses the forecast from the previous step as the
+        base for the current step's action, enabling a true two-action system.
+        """
+        if action is None or self.is_baseline_run:
+            return 0.0, 0.0
+
+        # --- 1. Determine the correct base for the CURRENT slot's action ---
+        # The base should be the price that was forecasted for this slot
+        # during the *previous* agent step.
+
+        # Check if a forecast exists (i.e., is non-zero).
+        if self.current_toll_profile[current_slot_idx] > 0:
+            base_toll_current = self.current_toll_profile[current_slot_idx]
+        # If no forecast exists, fall back to the previous slot's final price.
+        elif current_slot_idx > 0:
+            base_toll_current = self.current_toll_profile[current_slot_idx - 1]
+        # If it's the very first slot, use the default.
+        else:
+            base_toll_current = 3.0
+
+        # --- 2. Calculate and set the FINAL toll for the CURRENT slot ---
+        toll_change_current = float(
+            np.clip(action[0], -self.max_toll_change, self.max_toll_change)
+        )
+        new_toll_current = np.clip(
+            base_toll_current + toll_change_current,
+            self.MINIMUM_TOLL_PRICE,
+            self.max_toll_value,
+        )
+        self.current_toll_profile[current_slot_idx] = new_toll_current
+
+        # --- 3. Calculate and set the FORECAST for the NEXT slot ---
+        next_slot_idx = current_slot_idx + 1
+        if next_slot_idx < self.num_time_slots:
+            # The base for the next slot's forecast is the final price of the current slot.
+            base_toll_next = new_toll_current
+            toll_change_next = float(
+                np.clip(action[1], -self.max_toll_change, self.max_toll_change)
+            )
+            new_toll_next = np.clip(
+                base_toll_next + toll_change_next,
+                self.MINIMUM_TOLL_PRICE,
+                self.max_toll_value,
+            )
+            self.current_toll_profile[next_slot_idx] = new_toll_next
+
+        # For logging, we want to show what the agent's action was based on.
+        # The 'prev' value here IS the base_toll_current we determined in step 1.
+        return base_toll_current, new_toll_current
+
+    def _collect_per_second_stats(self):
+        """
+        Collects fine-grained data for each simulation second (departures, arrivals, revenue).
+        This is called inside the main simulation loop of the step function.
+        """
+        # Define current_slot_idx based on the precise current simulation time
+        elapsed_time = self.current_sim_step - self.start_time_seconds
+        current_slot_idx = int(elapsed_time / self.time_slot_duration)
+        if current_slot_idx >= self.num_time_slots:
+            current_slot_idx = self.num_time_slots - 1  # Clamp to last valid slot
+
+        # --- Departure Logging ---
+        departed_ids = traci.simulation.getDepartedIDList()
+        if departed_ids:
+            tollable_departures_count = 0
+            for veh_id in departed_ids:
+                if self.vehicle_queue.get(veh_id, {}).get("is_tollable", False):
+                    tollable_departures_count += 1
+                if veh_id not in self.vehicle_start_times:
+                    self.vehicle_start_times[veh_id] = self.current_sim_step
+
+            if tollable_departures_count > 0:
+                self.departed_vehicles_log.append(
+                    (
+                        self.current_sim_step,
+                        tollable_departures_count,
+                        current_slot_idx,
+                    )
+                )
+
+        # --- Travel Time Calculation ---
+        arrived_vehicles = traci.simulation.getArrivedIDList()
+        if arrived_vehicles:
+            for veh_id in arrived_vehicles:
+                if veh_id in self.vehicle_start_times:
+                    start_time = self.vehicle_start_times.pop(veh_id)
+                    travel_time = self.current_sim_step - start_time
+                    start_slot_idx = int(
+                        (start_time - self.start_time_seconds) / self.time_slot_duration
+                    )
+                    if 0 <= start_slot_idx < self.num_time_slots:
+                        self.travel_times_per_slot[start_slot_idx].append(travel_time)
+                        self.all_travel_times.append(travel_time)
+
+                # --- REVENUE CALCULATION (CORRECTED LOGIC) ---
+                if departed_ids and 0 <= current_slot_idx < len(
+                    self.current_toll_profile
+                ):
+                    step_revenue = 0
+                    agent_toll_price = self.current_toll_profile[current_slot_idx]
+
+                    for veh_id in departed_ids:
+                        vehicle_data = self.vehicle_queue.get(veh_id)
+                        if vehicle_data and vehicle_data.get("is_tollable", False):
+                            # --- THIS IS THE FIX ---
+                            # First, get the booked_toll value.
+                            toll_to_apply = vehicle_data.get("booked_toll")
+
+                            # If it's None (i.e., for any non-plannable-freight vehicle),
+                            # then fall back to the agent's dynamic toll price.
+                            if toll_to_apply is None:
+                                toll_to_apply = agent_toll_price
+
+                            step_revenue += toll_to_apply
+
+                    if step_revenue > 0:
+                        self.step_revenue_log.append((step_revenue, current_slot_idx))
 
     def step(self, action):
         """
-        Executes one RL step in the SUMO environment.
-        Each step advances by sim_step_length seconds.
-        STREAMLINED with essential error handling only.
+        Executes one RL step. Final correct version.
+        Orchestration Order: 1. Set prices -> 2. Drivers react -> 3. Simulate world.
         """
+        print("[NEW DEBUG] action = ", action)
         if not self.traci_connected:
             return (
                 np.full(self.observation_space.shape, -1.0),
@@ -723,183 +1001,72 @@ class SumoEnv:
                 False,
                 {"error": "TraCI not connected"},
             )
-        if not self._has_stepped:
-            traci.simulationStep()
-            self._has_stepped = True
-            return self._get_state(), 0.0, False, False, {}
-        if self.traci_connected:
-            self._emit_vehicles()
 
         episode_end_time = self.start_time_seconds + self.sim_max_steps
         if self.current_sim_step >= episode_end_time:
-            observation = self._get_state()
-            reward = self._calculate_reward()
-            return observation, reward, True, False, self.get_episode_info()
+            return (
+                self._get_state(),
+                self._calculate_reward(),
+                True,
+                False,
+                self.get_episode_info(),
+            )
 
-        # Before traci.simulationStep(), emit vehicles for this step
-        if self.traci_connected:
-            self._emit_vehicles()
+        elapsed_time = self.current_sim_step - self.start_time_seconds
+        current_slot_idx = int(elapsed_time / self.time_slot_duration)
 
-        # --- Action Application ---
-        # Only apply RL action at the start of each new slot
-        if action is not None and not self.is_baseline_run and (self.current_sim_step - self.start_time_seconds) % self.time_slot_duration == 0:
-            elapsed_time = self.current_sim_step - self.start_time_seconds
-            current_slot_idx = int(elapsed_time / self.time_slot_duration)
+        base_toll_for_log, new_toll_for_log = self._apply_agent_action(
+            action, current_slot_idx
+        )
+        self._simulate_driver_shifting(current_slot_idx)
 
-            # Log departures for the PREVIOUS slot before applying new action
-            if current_slot_idx > 0:
-                prev_slot_idx = current_slot_idx - 1
-                slot_start_time = self.start_time_seconds + (prev_slot_idx * self.time_slot_duration)
-                slot_end_time = slot_start_time + self.time_slot_duration
+        if (
+            not self.is_baseline_run
+            and hasattr(self, "_debug_action_count")
+            and self._debug_action_count < 5
+        ):
+            print(
+                f"   🎯 Action {self._debug_action_count + 1}: "
+                f"change={action[0]:.2f}, "
+                f"prev={base_toll_for_log:.2f} → new={new_toll_for_log:.2f} "
+                f"at slot {current_slot_idx}"
+            )
+            self._debug_action_count += 1
 
-                departures_in_slot = sum(
-                    count for ts, count, s_idx in self.departed_vehicles_log
-                    if s_idx == prev_slot_idx
-                )
-                print(f"   [LOG] Slot {prev_slot_idx} completed. Tollable Departures: {departures_in_slot}")
-
-            # --- First, set the next slot's toll (if exists) ---
-            next_slot_idx = current_slot_idx + 1
-            if next_slot_idx < self.num_time_slots:
-                if self.current_toll_profile[next_slot_idx] > 0:
-                    previous_toll_next = self.current_toll_profile[next_slot_idx]
-                else:
-                    previous_toll_next = self.current_toll_profile[current_slot_idx] if self.current_toll_profile[current_slot_idx] > 0 else 3.0
-                toll_change_next = float(np.clip(action[1], -self.max_toll_change, self.max_toll_change))
-                new_toll_next = np.clip(previous_toll_next + toll_change_next, self.MINIMUM_TOLL_PRICE, self.max_toll_value)
-                self.current_toll_profile[next_slot_idx] = new_toll_next
-                self.current_toll_profile[next_slot_idx] = np.clip(self.current_toll_profile[next_slot_idx], self.MINIMUM_TOLL_PRICE, self.max_toll_value)
-            # --- Then, set the current slot's toll and run shifting logic ---
-            if 0 <= current_slot_idx < self.num_time_slots:
-                if self.current_toll_profile[current_slot_idx] > 0:
-                    previous_toll = self.current_toll_profile[current_slot_idx]
-                elif current_slot_idx > 0:
-                    previous_toll = self.current_toll_profile[current_slot_idx - 1]
-                else:
-                    previous_toll = 3.0
-                toll_change = float(np.clip(action[0], -self.max_toll_change, self.max_toll_change))
-                new_toll = np.clip(previous_toll + toll_change, self.MINIMUM_TOLL_PRICE, self.max_toll_value)
-                self.current_toll_profile[current_slot_idx] = new_toll
-                self.current_toll_profile[current_slot_idx] = np.clip(self.current_toll_profile[current_slot_idx], self.MINIMUM_TOLL_PRICE, self.max_toll_value)
-                min_toll_step = self.current_toll_profile[current_slot_idx]
-                assert min_toll_step >= self.MINIMUM_TOLL_PRICE, f"Toll below minimum ({self.MINIMUM_TOLL_PRICE}) at step!"
-                try:
-                    self._apply_tolls(new_toll, current_slot_idx)
-                except Exception as e:
-                    print(f"[STEP] Warning: Failed to apply tolls: {e}. Continuing without shifting.")
-                if hasattr(self, '_debug_action_count') and self._debug_action_count < 5:
-                    print(f"   🎯 Action {self._debug_action_count + 1}: change={toll_change:.2f}, prev={previous_toll:.2f} → new={new_toll:.2f} at slot {current_slot_idx}")
-                    self._debug_action_count += 1
-
-        # --- Simulation Step Execution ---
+        slot_end_time = self.current_sim_step + self.time_slot_duration
         try:
-            # Performance optimization: only switch context if not already done
             if not self._context_switched and hasattr(self, "connection_id"):
                 traci.switch(self.connection_id)
                 self._context_switched = True
-
-            # --- FIX: Replaced incorrect loop with a single, synchronized step ---
-            if self.current_sim_step < episode_end_time:
+            while self.current_sim_step < slot_end_time:
+                if self.current_sim_step >= episode_end_time:
+                    break
+                self._emit_vehicles()
                 traci.simulationStep()
                 self.current_sim_step += self.sim_step_length
-
-
-            # --- FIX: Define current_slot_idx for all logic that follows ---
-            elapsed_time = self.current_sim_step - self.start_time_seconds
-            current_slot_idx = int(elapsed_time / self.time_slot_duration)
-
-            # Collect departure statistics (no need to switch again)
-            step_departures = 0
-            departed_ids = []
-            try:
-                departed_ids = traci.simulation.getDepartedIDList()
-                step_departures = len(departed_ids)
-            except traci.TraCIException:
-                step_departures = 0
-
-            # --- DEPARTURE LOGGING (Moved back to its original logic) ---
-            tollable_departures_count_this_step = 0
-            if step_departures > 0:
-                for veh_id in departed_ids:
-                    if self.vehicle_queue.get(veh_id, {}).get('is_tollable', False):
-                        tollable_departures_count_this_step += 1
-                if tollable_departures_count_this_step > 0:
-                    self.departed_vehicles_log.append(
-                        (self.current_sim_step, tollable_departures_count_this_step, current_slot_idx)
-                    )
-                for veh_id in departed_ids:
-                    if veh_id not in self.vehicle_start_times:
-                        self.vehicle_start_times[veh_id] = self.current_sim_step
-
-            # --- Travel Time Calculation ---
-            arrived_vehicles = traci.simulation.getArrivedIDList()
-            if arrived_vehicles:
-                for veh_id in arrived_vehicles:
-                    if veh_id in self.vehicle_start_times:
-                        start_time = self.vehicle_start_times.pop(veh_id)
-                        travel_time = self.current_sim_step - start_time
-                        # Assign travel time to the slot of departure
-                        start_slot_idx = int((start_time - self.start_time_seconds) / self.time_slot_duration)
-                        if 0 <= start_slot_idx < self.num_time_slots:
-                            self.travel_times_per_slot[start_slot_idx].append(travel_time)
-
-            # --- REVENUE CALCULATION (Corrected Logic) ---
-            if 0 <= current_slot_idx < len(self.current_toll_profile):
-                step_revenue = 0
-                agent_toll_price = max(self.current_toll_profile[current_slot_idx], self.MINIMUM_TOLL_PRICE)
-
-                for veh_id in departed_ids:
-                    vehicle_data = self.vehicle_queue.get(veh_id)
-                    if vehicle_data and vehicle_data.get('is_tollable', False):
-                        # Use booked toll if available, otherwise use agent's dynamic toll
-                        toll_to_apply = vehicle_data.get('booked_toll')
-                        if toll_to_apply is None:
-                            toll_to_apply = agent_toll_price
-
-                        step_revenue += toll_to_apply
-
-                assert step_revenue >= 0, "Negative step revenue!"
-                self.step_revenue_log.append((step_revenue, current_slot_idx))
-
+                self._collect_per_second_stats()
         except (traci.TraCIException, traci.exceptions.FatalTraCIError) as e:
-            error_msg = str(e).lower()
-            if "connection closed" in error_msg or "fatal" in error_msg:
-                self.traci_connected = False
-                print(f"[STEP] FATAL: TraCI connection lost: {e}. Ending episode.")
-                return (
-                    np.full(self.observation_space.shape, -1.0),
-                    -1.0,  # Penalty for crash
-                    True,
-                    False,
-                    {"error": f"TraCI fatal error: {e}"},
-                )
-            else:
-                print(f"[STEP] TraCI error (recoverable): {e}. Continuing.")
-                # Try to continue the episode with degraded functionality
-
+            self.traci_connected = False
+            print(f"[STEP] FATAL: TraCI connection lost: {e}. Ending episode.")
+            return (
+                np.full(self.observation_space.shape, -1.0),
+                -1.0,
+                True,
+                False,
+                {"error": f"TraCI fatal error: {e}"},
+            )
         except Exception as e:
             print(f"[STEP] Unexpected error during simulation: {e}")
-            # Log the error but try to continue
 
-        # Generate observation and reward
         observation = self._get_state()
-
-        # --- FIX: Episode termination now includes the cool-down period ---
-        episode_end_time = self.start_time_seconds + self.sim_max_steps
         terminated = self.current_sim_step >= episode_end_time
-        truncated = False
-
-        if terminated:
-            reward = self._calculate_reward()
-            print(f"   ✅ Episode ended. Final SUMO time: {self.current_sim_step}s. Total duration: {(self.current_sim_step - self.start_time_seconds)/3600:.2f}h")
-            print(f"   🚗 Vehicles shifted this episode: {self.total_vehicles_shifted}")
-        else:
-            # --- FIX: Use 0 reward for non-terminal steps for a sparse reward setup ---
-            reward = 0.0
-
+        reward = self._calculate_reward() if terminated else 0.0
         info = self.get_episode_info() if terminated else {}
-
-        return observation, reward, terminated, truncated, info
+        if terminated:
+            print(f"   ✅ Episode ended. Final SUMO time: {self.current_sim_step}s.")
+        print("observation", observation)
+        print("reward", reward)
+        return observation, reward, terminated, False, info
 
     def close(self):
         """
@@ -940,153 +1107,106 @@ class SumoEnv:
         """Ensure the environment is closed on object deletion."""
         self.close()
 
-    def _apply_tolls(self, toll_value, current_slot_idx):
+    def _simulate_driver_shifting(self, current_slot_idx):
         """
-        Apply a single toll value to the specified tolling stations (edges) in SUMO.
-        Also implements driver shifting logic based on toll prices.
-        STREAMLINED for stability and performance.
+        Triggers the vehicle shifting logic using the final, post-action toll profile.
         """
-        if not self.traci_connected:
-            print("[TOLLS] Warning: TraCI not connected. No tolls applied.")
+        if not self.traci_connected or self.is_baseline_run:
             return
 
         try:
-            # Performance optimization: context should already be set
-            # Only ensure context if not already switched
-            if not self._context_switched and hasattr(self, "connection_id"):
-                traci.switch(self.connection_id)
-                self._context_switched = True
-
-            # Validate toll value
-            if not isinstance(toll_value, (int, float)) or toll_value < 0:
-                print(f"[TOLLS] Warning: Invalid toll value: {toll_value}. Skipping.")
-                return
-
-            # Execute shifting logic only ONCE per time slot
-            if current_slot_idx > self.last_shift_slot:
-                try:
-                    self._shift_vehicles_based_on_tolls(
-                        self.current_toll_profile, current_slot_idx
-                    )
-                    self.last_shift_slot = current_slot_idx
-                except Exception as e:
-                    print(f"[TOLLS] Error during vehicle shifting: {e}")
-                    # Don't re-raise to prevent cascade failures
-
-        except traci.TraCIException as e:
-            print(f"[TOLLS] TraCI error during toll application: {e}")
-            if "connection closed" in str(e).lower() or "fatal" in str(e).lower():
-                self.traci_connected = False
-                raise  # Re-raise fatal errors
+            self._shift_vehicles_based_on_tolls(
+                self.current_toll_profile, current_slot_idx
+            )
         except Exception as e:
-            print(f"[TOLLS] Unexpected error: {e}")
-            # Log but don't crash
+            print(f"[SHIFT] Error during vehicle shifting: {e}")
 
     def _calculate_utility(self, travel_time, toll, vot, schedule_penalty=0):
-        """
-        Calculates the utility of a travel choice based on the utility model.
-        U = -(Travel_Time * VoT) - Toll - Schedule_Penalty
-        """
-        # Convert VoT from €/hour to €/second
-        vot_per_second = vot / 3600
-        return -(travel_time * vot_per_second) - toll - schedule_penalty
+        vot_per_sec = vot / 3600.0
+        return -(travel_time * vot_per_sec) - toll - schedule_penalty
 
     def _shift_vehicles_based_on_tolls(self, toll_values, current_slot_idx):
         """
-        Decides whether vehicles should shift to the next time slot based on a utility model.
-        A vehicle will shift if the utility of shifting is greater than the utility of staying.
+        Shifts drivers using the "Damped Logit" model to ensure small,
+        controllable shifts compatible with a pre-trained agent.
+        1. Calculates ideal shift probability using the pure Logit model.
+        2. Dampens this probability by a "max_response_fraction" that represents
+           real-world behavioral inertia and limited attention.
         """
         if current_slot_idx >= self.num_time_slots - 1:
-            # Final slot, no shifting possible
             return
 
         current_toll = toll_values[current_slot_idx]
         next_slot_toll = toll_values[current_slot_idx + 1]
-        # --- FIX: If future toll isn't set, assume it's the same as the current toll ---
-        if next_slot_toll == 0.0:
-            next_slot_toll = current_toll
 
-        # Estimate travel times for current and next slots
-        # (Using average of past observations, or a default if none)
-        current_travel_time = np.mean(self.travel_times_per_slot[current_slot_idx]) if self.travel_times_per_slot[current_slot_idx] else 300
-        # --- FIX: Drivers assume travel time in the next slot is the same as the current one ---
-        next_travel_time = current_travel_time
+        if current_toll <= next_slot_toll:
+            return
 
-        slot_start_time = self.start_time_seconds + (current_slot_idx * self.time_slot_duration)
+        slot_start_time = self.start_time_seconds + (
+            current_slot_idx * self.time_slot_duration
+        )
         slot_end_time = slot_start_time + self.time_slot_duration
 
-        num_shifted = 0
-        for veh_id in list(self.vehicles_to_emit):
+        eligible_by_persona = defaultdict(list)
+        # ... (code to populate eligible_by_persona is the same)
+        vehicles_in_scope = list(self.vehicles_to_emit)
+        for veh_id in vehicles_in_scope:
+            if veh_id not in self.vehicle_queue:
+                continue
             v = self.vehicle_queue[veh_id]
-            # Only apply shifting to tollable vehicles
-            if not v.get('is_tollable', False):
+            if (
+                v.get("is_tollable", False)
+                and not v["has_shifted"]
+                and slot_start_time <= v["depart"] < slot_end_time
+            ):
+                eligible_by_persona[v["persona"]].append(veh_id)
+
+        if not any(eligible_by_persona.values()):
+            return
+
+        # Use the requested travel time beliefs
+        tt_current = self.recent_average_travel_time
+        tt_daily_average = self.baseline_travel_time
+        total_shifted_this_slot = 0
+
+        for persona_name, vehicle_ids in eligible_by_persona.items():
+            if not vehicle_ids:
                 continue
-            # --- UNIFIED PLAN CHANGE: Only apply tactical shifting to Cars ---
-            if v['persona'] in ["plannable_freight", "time_critical_freight"]:
-                continue
-            if slot_start_time <= v['depart'] < slot_end_time and not v['has_shifted']:
-                persona_params = self.persona_parameters[v['persona']]
-                vot = persona_params['vot']
-                schedule_penalty_per_hour = persona_params['schedule_delay_penalty']
-                delay_duration_hours = self.time_slot_duration / 3600.0
-                scaled_schedule_penalty = schedule_penalty_per_hour * delay_duration_hours
-                # --- NEW: Step 1 - The Rationality Constraint ---
-                # A driver will only even consider shifting if there is a monetary incentive.
-                if next_slot_toll < current_toll:
 
-                    # --- Step 2 - Calculate Utility for the Valid Choice ---
-                    # Now that we know a discount is offered, we calculate the full utility.
-                    utility_stay = self._calculate_utility(current_travel_time, current_toll, vot)
-                    utility_shift = self._calculate_utility(next_travel_time, next_slot_toll, vot, scaled_schedule_penalty)
+            persona_params = self.persona_parameters[persona_name]
+            vot = persona_params.get("vot", 0.0)
+            schedule_penalty = persona_params.get("schedule_delay_penalty", 1000.0)
+            logit_lambda = persona_params.get("logit_lambda", 0.05)
+            max_response_fraction = persona_params.get("max_response_fraction", 0.0)
 
-                    utility_diff = utility_shift - utility_stay
+            # Calculate Net Utility Gain including travel time expectations
+            utility_stay = self._calculate_utility(tt_current, current_toll, vot)
+            utility_shift = self._calculate_utility(
+                tt_daily_average, next_slot_toll, vot, schedule_penalty
+            )
+            net_utility_gain = utility_shift - utility_stay
 
-                    # --- Step 3 - Probabilistic Decision (for rational choices only) ---
-                    # Only shift if the overall utility is still positive (the discount outweighs the delay penalty)
-                    if utility_diff > 0:
+            # 1. Calculate the ideal shift probability for an "attentive" driver
+            ideal_shift_prob = 1.0 / (1.0 + np.exp(-logit_lambda * net_utility_gain))
 
-                        sensitivity = persona_params.get('logit_sensitivity', 1.0)
-                        shift_prob = 1 / (1 + np.exp(-sensitivity * utility_diff))
+            # 2. Dampen the result to get the final, realistic shift proportion
+            # This is the key step to prevent large shifts
+            final_shift_proportion = ideal_shift_prob * max_response_fraction
 
-                        if random.random() < shift_prob:
-                            new_depart_time = v['depart'] + self.time_slot_duration
-                            sim_end_time = self.start_time_seconds + self.sim_max_steps
-                            if new_depart_time < sim_end_time:
-                                v['depart'] = new_depart_time
-                                v['has_shifted'] = True
-                                num_shifted += 1
-                                self.persona_decision_log.append({
-                                    'persona': v['persona'],
-                                    'shifted': True,
-                                    'toll_increase': current_toll - next_slot_toll,
-                                    'slot_idx': current_slot_idx,
-                                    'shift_prob': shift_prob,
-                                })
-        if num_shifted > 0:
-            self.total_vehicles_shifted += num_shifted
+            # 3. Calculate the number of vehicles to shift
+            num_to_shift = int(len(vehicle_ids) * final_shift_proportion)
+
+            if num_to_shift > 0:
+                vehicles_to_shift = random.sample(vehicle_ids, num_to_shift)
+                for veh_id in vehicles_to_shift:
+                    self.vehicle_queue[veh_id]["depart"] += self.time_slot_duration
+                    self.vehicle_queue[veh_id]["has_shifted"] = True
+
+                total_shifted_this_slot += num_to_shift
+
+        if total_shifted_this_slot > 0:
+            self.total_vehicles_shifted += total_shifted_this_slot
             self.needs_resort = True
-            print(f"[SHIFT] Slot {current_slot_idx}: Shifted {num_shifted} vehicles based on utility.")
-        if num_shifted == 0 and current_slot_idx < 3:
-            print(f"[DEBUG] No vehicles shifted in slot {current_slot_idx}. Example utilities:")
-            count = 0
-            for veh_id in list(self.vehicles_to_emit):
-                v = self.vehicle_queue[veh_id]
-                if not v.get('is_tollable', False):
-                    continue
-                if v['persona'] in ["plannable_freight", "time_critical_freight"]:
-                    continue
-                if slot_start_time <= v['depart'] < slot_end_time and not v['has_shifted']:
-                    persona_params = self.persona_parameters[v['persona']]
-                    vot = persona_params['vot']
-                    schedule_penalty_per_hour = persona_params['schedule_delay_penalty']
-                    delay_duration_hours = self.time_slot_duration / 3600.0
-                    scaled_schedule_penalty = schedule_penalty_per_hour * delay_duration_hours
-                    utility_stay = self._calculate_utility(current_travel_time, current_toll, vot)
-                    utility_shift = self._calculate_utility(next_travel_time, next_slot_toll, vot, scaled_schedule_penalty)
-                    print(f"  {v['persona']}: stay={utility_stay:.2f}, shift={utility_shift:.2f}, penalty={scaled_schedule_penalty:.2f}, tolls: {current_toll:.2f}->{next_slot_toll:.2f}")
-                    count += 1
-                    if count >= 5:
-                        break
 
     def _strategic_booking_pre_simulation(self):
         """
@@ -1098,8 +1218,9 @@ class SumoEnv:
         """
         print("[STRATEGY] Starting strategic pre-simulation booking...")
         import time
+
         strategy_start = time.time()
-        num_slots_24h = 24 * 4 # 96 slots for 24 hours
+        num_slots_24h = 24 * 4  # 96 slots for 24 hours
 
         # --- FIX: Load default baseline to determine peak/off-peak hours ---
         # This prevents cheating by using the actual evaluation day's traffic pattern
@@ -1108,37 +1229,47 @@ class SumoEnv:
         else:
             default_baseline_file = "cached_baselines/baseline_24h_merged.json"
 
-        print(f"[STRATEGY] Loading historical baseline from {default_baseline_file} for peak/off-peak determination...")
+        print(
+            f"[STRATEGY] Loading historical baseline from {default_baseline_file} for peak/off-peak determination..."
+        )
 
         try:
             with open(default_baseline_file, "r") as f:
                 baseline_data = json.load(f)
             historical_demand = np.array(baseline_data["departures_per_slot"])
-            print(f"[STRATEGY] Historical baseline loaded: {len(historical_demand)} slots, peak at slot {baseline_data.get('peak_slot', 'unknown')}")
+            print(
+                f"[STRATEGY] Historical baseline loaded: {len(historical_demand)} slots, peak at slot {baseline_data.get('peak_slot', 'unknown')}"
+            )
         except FileNotFoundError:
-            print(f"[STRATEGY] Warning: Default baseline {default_baseline_file} not found. Using fixed off-peak hours.")
+            print(
+                f"[STRATEGY] Warning: Default baseline {default_baseline_file} not found. Using fixed off-peak hours."
+            )
             # Fallback to empty demand if baseline not available
             historical_demand = np.zeros(num_slots_24h)
         except Exception as e:
-            print(f"[STRATEGY] Warning: Error loading baseline {default_baseline_file}: {e}. Using fixed off-peak hours.")
+            print(
+                f"[STRATEGY] Warning: Error loading baseline {default_baseline_file}: {e}. Using fixed off-peak hours."
+            )
             historical_demand = np.zeros(num_slots_24h)
 
         # 1. Create demand forecast from the initial vehicle queue (for logging only)
         current_demand_forecast = np.zeros(num_slots_24h)
         for veh_id, v in self.vehicle_queue.items():
             # Consider the first 24h of demand for logging
-            if v['depart'] < 24 * 3600:
-                slot_idx = int(v['depart'] / self.time_slot_duration)
+            if v["depart"] < 24 * 3600:
+                slot_idx = int(v["depart"] / self.time_slot_duration)
                 if 0 <= slot_idx < num_slots_24h:
                     current_demand_forecast[slot_idx] += 1
 
-        self.initial_demand_profile = current_demand_forecast.copy() # --- W&B LOGGING ---
+        self.initial_demand_profile = (
+            current_demand_forecast.copy()
+        )  # --- W&B LOGGING ---
 
         # --- NEW: W&B LOGGING for freight shifting ---
         self.plannable_freight_initial_demand = np.zeros(num_slots_24h)
         for veh_id, v in self.vehicle_queue.items():
-            if v['persona'] == 'plannable_freight' and v['depart'] < 24 * 3600:
-                slot_idx = int(v['depart'] / self.time_slot_duration)
+            if v["persona"] == "plannable_freight" and v["depart"] < 24 * 3600:
+                slot_idx = int(v["depart"] / self.time_slot_duration)
                 if 0 <= slot_idx < num_slots_24h:
                     self.plannable_freight_initial_demand[slot_idx] += 1
 
@@ -1147,39 +1278,58 @@ class SumoEnv:
 
         if len(historical_demand) > 0 and np.max(historical_demand) > 0:
             # Use historical data to determine peak periods
-            peak_demand_threshold = np.percentile(historical_demand, 80) # Top 20% of historical slots are "peak"
+            peak_demand_threshold = np.percentile(
+                historical_demand, 80
+            )  # Top 20% of historical slots are "peak"
             off_peak_toll = self.MINIMUM_TOLL_PRICE
-            peak_toll = self.max_toll_value / 2 # A moderate peak price for the static plan
+            peak_toll = (
+                self.max_toll_value / 2
+            )  # A moderate peak price for the static plan
 
             for i in range(min(len(historical_demand), num_slots_24h)):
                 if historical_demand[i] > peak_demand_threshold:
                     booking_price_vector[i] = peak_toll
 
-            print(f"[STRATEGY] Using historical peak threshold: {peak_demand_threshold:.0f} vehicles/slot")
+            print(
+                f"[STRATEGY] Using historical peak threshold: {peak_demand_threshold:.0f} vehicles/slot"
+            )
         else:
-            print("[STRATEGY] No historical data available, using fixed time-based peak/off-peak definition")
+            print(
+                "[STRATEGY] No historical data available, using fixed time-based peak/off-peak definition"
+            )
 
         # Define off-peak hours (e.g., 10 PM to 5 AM) and ensure they have the lowest toll
         # These are standard off-peak hours that don't depend on the evaluation day's traffic
-        off_peak_start_slot = 22 * 4 # 10 PM
-        off_peak_end_slot = 5 * 4   # 5 AM
+        off_peak_start_slot = 22 * 4  # 10 PM
+        off_peak_end_slot = 5 * 4  # 5 AM
         booking_price_vector[off_peak_start_slot:] = self.MINIMUM_TOLL_PRICE
         booking_price_vector[:off_peak_end_slot] = self.MINIMUM_TOLL_PRICE
 
         # 3. Find all cheapest slots and distribute Plannable Freight across them
         # Create a list of all available off-peak slots
-        off_peak_slots = list(range(off_peak_start_slot, num_slots_24h)) + list(range(0, off_peak_end_slot))
+        off_peak_slots = list(range(off_peak_start_slot, num_slots_24h)) + list(
+            range(0, off_peak_end_slot)
+        )
 
         if not off_peak_slots:
-            print("[STRATEGY] Warning: No off-peak slots defined. Skipping HGV rescheduling.")
+            print(
+                "[STRATEGY] Warning: No off-peak slots defined. Skipping HGV rescheduling."
+            )
             return
 
-        print(f"[STRATEGY] Off-peak slots defined: {len(off_peak_slots)} slots (10 PM - 5 AM)")
+        print(
+            f"[STRATEGY] Off-peak slots defined: {len(off_peak_slots)} slots (10 PM - 5 AM)"
+        )
 
         # --- PERFORMANCE: Pre-filter plannable freight vehicles that are tollable ---
         plannable_vehicles = [
-            (veh_id, v) for veh_id, v in self.vehicle_queue.items()
-            if (v['persona'] == 'plannable_freight' and v.get('is_in_initial_scope', False) and v.get('is_tollable', False))
+            (veh_id, v)
+            for veh_id, v in self.vehicle_queue.items()
+            if (
+                v["persona"] == "plannable_freight"
+                and v.get("is_in_initial_scope", False)
+                and v.get("is_tollable", False)
+            )
         ]
 
         num_trucks_rescheduled = 0
@@ -1190,16 +1340,20 @@ class SumoEnv:
 
             # Add a random offset within that slot
             departure_offset = random.uniform(0, self.time_slot_duration)
-            v['depart'] = slot_start_time + departure_offset
+            v["depart"] = slot_start_time + departure_offset
 
             # --- Store the booked price in the vehicle's data (based on historical pattern) ---
-            v['booked_toll'] = booking_price_vector[target_slot]
+            v["booked_toll"] = booking_price_vector[target_slot]
 
             num_trucks_rescheduled += 1
 
         if num_trucks_rescheduled > 0:
-            print(f"[STRATEGY] Re-scheduled and distributed {num_trucks_rescheduled} 'Plannable Freight' HGVs across {len(off_peak_slots)} off-peak slots.")
-            print(f"[STRATEGY] Booking decisions based on historical baseline, not current evaluation day traffic.")
+            print(
+                f"[STRATEGY] Re-scheduled and distributed {num_trucks_rescheduled} 'Plannable Freight' HGVs across {len(off_peak_slots)} off-peak slots."
+            )
+            print(
+                f"[STRATEGY] Booking decisions based on historical baseline, not current evaluation day traffic."
+            )
             # --- PERFORMANCE: Only resort if we actually rescheduled vehicles ---
             self.needs_resort = True
 
@@ -1207,11 +1361,11 @@ class SumoEnv:
         post_strategic_demand = np.zeros(num_slots_24h)
         self.plannable_freight_post_strategic_demand = np.zeros(num_slots_24h)
         for veh_id, v in self.vehicle_queue.items():
-            if v['depart'] < 24 * 3600:
-                slot_idx = int(v['depart'] / self.time_slot_duration)
+            if v["depart"] < 24 * 3600:
+                slot_idx = int(v["depart"] / self.time_slot_duration)
                 if 0 <= slot_idx < num_slots_24h:
                     post_strategic_demand[slot_idx] += 1
-                    if v['persona'] == 'plannable_freight':
+                    if v["persona"] == "plannable_freight":
                         self.plannable_freight_post_strategic_demand[slot_idx] += 1
         self.post_strategic_demand_profile = post_strategic_demand
 
@@ -1227,13 +1381,20 @@ class SumoEnv:
         3. Overrides the vehicle type (vtype) accordingly.
         """
         # --- PERFORMANCE: Use cached data if available ---
-        if (self._vehicle_cache is not None and
-            self._vehicle_cache_file == self.emitter_file_path):
-            print(f"[EMIT] Using cached vehicle data ({len(self._vehicle_cache):,} vehicles)")
-            vehicle_queue = self._vehicle_cache.copy()
+        if (
+            self._vehicle_cache is not None
+            and self._vehicle_cache_file == self.emitter_file_path
+        ):
+            print(
+                f"[EMIT] Using cached vehicle data ({len(self._vehicle_cache):,} vehicles)"
+            )
+            return self._vehicle_cache.copy()
         else:
             print(f"[EMIT] Parsing emitter file: {self.emitter_file_path}")
             import time
+
+            np.random.seed(42)
+
             parse_start = time.time()
             tree = ET.parse(self.emitter_file_path)
             root = tree.getroot()
@@ -1242,70 +1403,91 @@ class SumoEnv:
             # --- Hierarchical Persona Assignment ---
 
             # Map groups based on vtype declared in emitter file
-            hgv_personas = {p: d for p, d in self.persona_parameters.items() if d["vtype"] == "LKW"}
-            car_personas = {p: d for p, d in self.persona_parameters.items() if d["vtype"] == "PKW"}
+            hgv_personas = {
+                p: d for p, d in self.persona_parameters.items() if d["vtype"] == "LKW"
+            }
+            car_personas = {
+                p: d for p, d in self.persona_parameters.items() if d["vtype"] == "PKW"
+            }
 
             # Pre-compute normalised sub-shares (within each group)
             hgv_total_share = sum(d["share"] for d in hgv_personas.values())
             car_total_share = sum(d["share"] for d in car_personas.values())
 
-            hgv_sub_shares = [d["share"] / hgv_total_share for d in hgv_personas.values()]
-            car_sub_shares = [d["share"] / car_total_share for d in car_personas.values()]
+            hgv_sub_shares = [
+                d["share"] / hgv_total_share for d in hgv_personas.values()
+            ]
+            car_sub_shares = [
+                d["share"] / car_total_share for d in car_personas.values()
+            ]
 
             hgv_persona_names = list(hgv_personas.keys())
             car_persona_names = list(car_personas.keys())
 
             sim_end_time = self.start_time_seconds + self.sim_max_steps
 
-            for v_xml in root.findall('.//vehicle'):
-                veh_id = v_xml.attrib['id']
-                original_vtype = v_xml.attrib.get('type', 'PKW')  # default to PKW
+            for v_xml in root.findall(".//vehicle"):
+                veh_id = v_xml.attrib["id"]
+                original_vtype = v_xml.attrib.get("type", "PKW")  # default to PKW
 
                 # Determine group from original type (LKW vs PKW)
-                if original_vtype.upper() == 'LKW':
+                if original_vtype.upper() == "LKW":
                     persona_name = np.random.choice(hgv_persona_names, p=hgv_sub_shares)
                 else:
                     persona_name = np.random.choice(car_persona_names, p=car_sub_shares)
 
-                depart_time = float(v_xml.attrib['depart'])
-                route_id = v_xml.attrib['route']
+                depart_time = float(v_xml.attrib["depart"])
+                route_id = v_xml.attrib["route"]
 
                 persona_data = self.persona_parameters[persona_name]
 
                 vehicle_queue[veh_id] = {
-                    'depart': depart_time,
-                    'type': persona_data["vtype"], # Override vtype
-                    'route': route_id,
-                    'departLane': v_xml.attrib.get('departLane', 'best'),
-                    'departPos': v_xml.attrib.get('departPos', 'random_free'),
-                    'departSpeed': v_xml.attrib.get('departSpeed', 'max'),
-                    'arrivalPos': v_xml.attrib.get('arrivalPos', 'max'),
-                    'persona': persona_name,
-                    'has_shifted': False,
-                    'is_in_initial_scope': self.start_time_seconds <= depart_time < sim_end_time,
-                    'is_tollable': self._route_cache.get(route_id, False), # Tag at creation
-                    'booked_toll': None # NEW: For plannable freight contract
+                    "depart": depart_time,
+                    "type": persona_data["vtype"],  # Override vtype
+                    "route": route_id,
+                    "departLane": v_xml.attrib.get("departLane", "best"),
+                    "departPos": v_xml.attrib.get("departPos", "random_free"),
+                    "departSpeed": v_xml.attrib.get("departSpeed", "max"),
+                    "arrivalPos": v_xml.attrib.get("arrivalPos", "max"),
+                    "persona": persona_name,
+                    "has_shifted": False,
+                    # "is_in_initial_scope": self.start_time_seconds
+                    # <= depart_time
+                    # < sim_end_time,
+                    "is_tollable": self._route_cache.get(
+                        route_id, False
+                    ),  # Tag at creation
+                    "booked_toll": None,  # NEW: For plannable freight contract
                 }
-                self.persona_counts[persona_name] += 1 # --- W&B LOGGING ---
+                self.persona_counts[persona_name] += 1  # --- W&B LOGGING ---
 
             parse_time = time.time() - parse_start
-            print(f"[EMIT] Parsed and assigned personas for {len(vehicle_queue):,} vehicles ({parse_time:.1f}s)")
+            print(
+                f"[EMIT] Parsed and assigned personas for {len(vehicle_queue):,} vehicles ({parse_time:.1f}s)"
+            )
 
             # --- PERFORMANCE: Cache the parsed data ---
             self._vehicle_cache = vehicle_queue.copy()
             self._vehicle_cache_file = self.emitter_file_path
 
-        self.vehicle_queue = vehicle_queue
-        self.vehicles_to_emit = set(vehicle_queue.keys())
-        self.emitted_vehicles = set()
+        # self.vehicle_queue = vehicle_queue
+        # self.vehicles_to_emit = set(vehicle_queue.keys())
+        # self.emitted_vehicles = set()
+        return vehicle_queue
 
     def _emit_vehicles(self):
         if not self.traci_connected:
             return
-        emit_window = 30.0 # INCREASED from 10.0 to be larger than the sim_step_length
-        if not hasattr(self, 'emit_index') or self.emit_index == 0 or getattr(self, 'needs_resort', False):
+        emit_window = 30.0  # INCREASED from 10.0 to be larger than the sim_step_length
+        if (
+            not hasattr(self, "emit_index")
+            or self.emit_index == 0
+            or getattr(self, "needs_resort", False)
+        ):
             self.emit_index = 0
-            self.sorted_vehicle_ids = sorted(self.vehicles_to_emit, key=lambda vid: self.vehicle_queue[vid]['depart'])
+            self.sorted_vehicle_ids = sorted(
+                self.vehicles_to_emit, key=lambda vid: self.vehicle_queue[vid]["depart"]
+            )
             self.needs_resort = False
 
         while self.emit_index < len(self.sorted_vehicle_ids):
@@ -1316,20 +1498,20 @@ class SumoEnv:
                 continue
 
             v = self.vehicle_queue[veh_id]
-            if v['depart'] < self.current_sim_step:
+            if v["depart"] < self.current_sim_step:
                 self.emit_index += 1
                 continue
-            if v['depart'] >= self.current_sim_step + emit_window:
+            if v["depart"] >= self.current_sim_step + emit_window:
                 break
             try:
                 traci.vehicle.add(
                     vehID=veh_id,
-                    routeID=v['route'],
-                    typeID=v['type'],
-                    depart=str(v['depart']),
-                    departLane=v['departLane'],
-                    departPos=v['departPos'],
-                    departSpeed=v['departSpeed']
+                    routeID=v["route"],
+                    typeID=v["type"],
+                    depart=str(v["depart"]),
+                    departLane=v["departLane"],
+                    departPos=v["departPos"],
+                    departSpeed=v["departSpeed"],
                 )
                 self.vehicles_to_emit.remove(veh_id)
                 self.emitted_vehicles.add(veh_id)
@@ -1388,23 +1570,28 @@ class SumoEnv:
         """
         Get diagnostic statistics about vehicle flow for debugging.
         """
-        if not hasattr(self, 'vehicle_queue') or not self.vehicle_queue:
+        if not hasattr(self, "vehicle_queue") or not self.vehicle_queue:
             return {"error": "No vehicle queue available"}
 
         total_vehicles = len(self.vehicle_queue)
-        vehicles_to_emit_count = len(self.vehicles_to_emit) if self.vehicles_to_emit else 0
-        vehicles_emitted_count = len(self.emitted_vehicles) if self.emitted_vehicles else 0
+        vehicles_to_emit_count = (
+            len(self.vehicles_to_emit) if self.vehicles_to_emit else 0
+        )
+        vehicles_emitted_count = (
+            len(self.emitted_vehicles) if self.emitted_vehicles else 0
+        )
 
         # Calculate vehicles per slot for debugging
         vehicles_per_slot = [0] * self.num_time_slots
         for veh_id, v in self.vehicle_queue.items():
-            slot_idx = int(v['depart'] / self.time_slot_duration)
+            slot_idx = int(v["depart"] / self.time_slot_duration)
             if 0 <= slot_idx < self.num_time_slots:
                 vehicles_per_slot[slot_idx] += 1
 
         episode_end_time = self.start_time_seconds + self.sim_max_steps
-        vehicles_beyond_episode = sum(1 for v in self.vehicle_queue.values()
-                                    if v['depart'] >= episode_end_time)
+        vehicles_beyond_episode = sum(
+            1 for v in self.vehicle_queue.values() if v["depart"] >= episode_end_time
+        )
 
         return {
             "total_vehicles": total_vehicles,
@@ -1414,5 +1601,5 @@ class SumoEnv:
             "vehicles_per_slot": vehicles_per_slot,
             "vehicles_beyond_episode": vehicles_beyond_episode,
             "current_sim_time": self.current_sim_step,
-            "episode_end_time": episode_end_time
+            "episode_end_time": episode_end_time,
         }
