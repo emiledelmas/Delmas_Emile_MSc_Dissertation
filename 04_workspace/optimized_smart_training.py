@@ -150,7 +150,7 @@ def _run_single_eval_segment(
     done = False
     while not done:
         with torch.no_grad():
-            obs_tensor = torch.FloatTensor(obs).unsqueeze(0).to(agent.device)
+            obs_tensor = torch.FloatTensor(obs).unsqueeze(0)
             act_tensor, _, _ = agent.actor_critic.act(obs_tensor)
             action = act_tensor.cpu().numpy().flatten()
         next_obs, _, term, trunc, _ = agent_env.step(action)
@@ -254,11 +254,11 @@ def create_training_environment(
     """Create environment for specific training periods."""
 
     periods = {
-        "morning_peak": (5 * 3600, 10 * 3600),  # 7:00-9:00 AM (2 hours)
-        "afternoon_peak": (15 * 3600, 20 * 3600),  # 5:00-7:00 PM (2 hours)
-        "mid_day_off_peak": (10 * 3600, 15 * 3600),  # NEW: 11:00 AM - 1:00 PM
-        "early_morning": (0 * 3600, 5 * 3600),  # NEW: 5:00 AM - 7:00 AM
-        "off_peak_night": (19 * 3600, 24 * 3600),  # NEW: 10:00 PM - 12:00 AM
+        "morning_peak": (7 * 3600, 9 * 3600),  # 7:00-9:00 AM (2 hours)
+        "afternoon_peak": (17 * 3600, 19 * 3600),  # 5:00-7:00 PM (2 hours)
+        "mid_day_off_peak": (11 * 3600, 13 * 3600),  # NEW: 11:00 AM - 1:00 PM
+        "early_morning": (5 * 3600, 7 * 3600),  # NEW: 5:00 AM - 7:00 AM
+        "off_peak_night": (22 * 3600, 24 * 3600),  # NEW: 10:00 PM - 12:00 AM
     }
 
     if time_period == "random_peak":
@@ -266,7 +266,7 @@ def create_training_environment(
         time_period = random.choice(list(periods.keys()))
 
     start_time, end_time = periods[time_period]
-    sim_duration = int(5 * 3600)  # 2 hour episodes for faster iterations
+    sim_duration = int(2 * 3600)  # 2 hour episodes for faster iterations
 
     # --- NEW: Calculate the baseline peak for the specific training period ---
     time_slot_duration = 900  # 15 minutes
@@ -312,7 +312,6 @@ def create_training_environment(
         baseline_travel_time=period_baseline_travel_time,  # Pass the calculated travel time
         plannable_freight_baseline_path="cached_baselines/baseline_24h_tolled_only.json",  # FIX
         is_baseline_run=False,  # Explicitly disable for training
-        enable_strategic_shifting=False,
     )
 
     # Boost reward weight for peak reduction so it dominates the signal
@@ -366,7 +365,6 @@ def create_quick_evaluation_environment(
         max_toll_value=8.0,
         is_baseline_run=is_baseline_run,  # Pass the flag
         plannable_freight_baseline_path="cached_baselines/baseline_24h_tolled_only.json",  # FIX
-        enable_strategic_shifting=False,
     )
 
     print(
@@ -571,7 +569,7 @@ def run_quick_evaluation(
 
     while not done:
         with torch.no_grad():
-            obs_tensor = torch.FloatTensor(obs).unsqueeze(0).to(agent.device)
+            obs_tensor = torch.FloatTensor(obs).unsqueeze(0)
             action_tensor, _, _ = agent.actor_critic.act(obs_tensor)
             action = action_tensor.cpu().numpy().flatten()
         next_obs, reward, terminated, truncated, _ = eval_env.step(action)
@@ -680,7 +678,7 @@ def run_full_evaluation(
 
     while not done:
         with torch.no_grad():
-            obs_tensor = torch.FloatTensor(obs).unsqueeze(0).to(agent.device)
+            obs_tensor = torch.FloatTensor(obs).unsqueeze(0)
             action_tensor, _, _ = agent.actor_critic.act(obs_tensor)
             action = action_tensor.cpu().numpy().flatten()
         next_obs, reward, terminated, truncated, info = agent_env.step(action)
@@ -1032,102 +1030,6 @@ def log_wandb_plots(episode_info: Dict, episode_num: int):
         wandb.log(log_data)
 
 
-def run_ppo_episode_batch(
-    agent: PPO, env: SumoEnv, num_episodes: int = 5
-) -> Tuple[float, Dict]:
-    """
-    Runs a batch of training episodes for the PPO agent.
-
-    This function follows an episode-centric training loop:
-    1. Collect experiences for one full episode.
-    2. At the end of the episode, calculate advantages (GAE).
-    3. Update the agent's policy using the collected data.
-    4. Clear the memory and repeat for the next episode.
-
-    Args:
-        agent: The PPO agent to be trained.
-        env: The SumoEnv environment.
-        num_episodes: The number of full episodes to run in this batch.
-
-    Returns:
-        A tuple containing the total reward accumulated over the batch and a
-        dictionary of info from the last completed episode.
-    """
-    batch_total_reward = 0
-    batch_total_steps = 0
-
-    print(f"   🔄 Starting PPO training batch of {num_episodes} episodes.")
-
-    for episode_num in range(1, num_episodes + 1):
-        # 1. Reset environment and memory for the new episode
-        obs, _ = env.reset()
-        agent.memory.clear_memory()  # Clear memory at the start of each episode
-
-        done = False
-        episode_reward = 0
-
-        # 2. Run one full episode and collect experiences
-        while not done:
-            with torch.no_grad():
-                obs_tensor = torch.FloatTensor(obs).unsqueeze(0).to(agent.device)
-                action_tensor, action_logprob, value = agent.actor_critic.act(
-                    obs_tensor
-                )
-                action = action_tensor.cpu().numpy().flatten()
-
-            clipped_action = np.clip(
-                action, env.action_space.low, env.action_space.high
-            )
-            next_obs, reward, terminated, truncated, info = env.step(clipped_action)
-            done = terminated or truncated
-
-            # Store the transition in the agent's memory buffer
-            agent.memory.push(obs, action, reward, value.item(), action_logprob.item())
-
-            obs = next_obs
-            episode_reward += reward
-            batch_total_steps += 1
-            agent.global_step += 1
-
-        # 3. Process experiences and optimize at the end of the episode
-        # Calculate the value of the last state for GAE calculation
-        if truncated:
-            with torch.no_grad():
-                obs_tensor = torch.FloatTensor(next_obs).unsqueeze(0).to(agent.device)
-                last_value = agent.actor_critic.get_value(obs_tensor).item()
-        else:  # Episode terminated normally
-            last_value = 0.0
-
-        # Calculate Generalized Advantage Estimation (GAE)
-        agent.memory.GAE_cal(last_value)
-
-        # Optimize the policy using all experiences from the completed episode
-        print(
-            f"     🧠 Episode {episode_num} finished. Optimizing with {agent.memory.idx} new experiences..."
-        )
-        agent.optimise()
-        # Note: The memory is cleared at the start of the next episode loop
-
-        batch_total_reward += episode_reward
-        print(
-            f"     ✅ Episode {episode_num}/{num_episodes} completed. Reward: {episode_reward:.2f}"
-        )
-
-    # After the batch is complete, gather info from the final episode
-    final_episode_info = (
-        env.get_episode_info() if hasattr(env, "get_episode_info") else {}
-    )
-    final_episode_info.update(
-        {
-            "total_reward_over_batch": batch_total_reward,
-            "total_steps_in_batch": batch_total_steps,
-            "episodes_completed": num_episodes,
-        }
-    )
-
-    return batch_total_reward, final_episode_info
-
-
 def optimized_training_system(
     num_episodes: int = 100,
     quick_eval_frequency: int = 5,  # Quick eval every 5 episodes
@@ -1168,9 +1070,8 @@ def optimized_training_system(
     )
 
     # Create initial training environment to get observation/action spaces
-    # temp_env = create_training_environment("morning_peak", training_duration_hours)
+    temp_env = create_training_environment("morning_peak", training_duration_hours)
 
-    temp_env = create_full_day_training_env(baseline_data, baseline_departures)
     # Create PPO agent
     print(f"🤖 Creating PPO agent...")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1181,21 +1082,21 @@ def optimized_training_system(
         gamma=0.99,
         lamb=0.95,
         eps_clip=0.2,
-        K_epochs=8,  # Increased epochs for more learning per batch
+        K_epochs=10,  # Increased epochs for more learning per batch
         observation_space=temp_env.observation_space,
         action_space=temp_env.action_space,
-        num_cells=256,
+        num_cells=128,
         layer_num=3,
-        actor_lr=3e-5,  # Lowered actor learning rate for stability
-        critic_lr=3e-5,  # Lowered critic learning rate for stability
-        memory_size=128,
-        minibatch_size=32,
+        actor_lr=1e-5,  # Lowered actor learning rate for stability
+        critic_lr=5e-5,  # Lowered critic learning rate for stability
+        memory_size=1000,
+        minibatch_size=256,
         max_training_iter=200,
         cal_total_loss=True,
         c1=0.5,  # Standard value loss coefficient
         c2=0.01,  # Small, constant entropy bonus to encourage exploration
         early_stop=True,
-        kl_threshold=0.01,  # Stricter KL threshold for early stopping
+        kl_threshold=0.02,  # Stricter KL threshold for early stopping
         parameters_hardshare=True,
         max_grad_norm=0.5,
         device=device,
@@ -1240,59 +1141,43 @@ def optimized_training_system(
 
     # Curriculum learning: start with easier periods, gradually add complexity
     period_weights = [0.45, 0.45, 0.04, 0.03, 0.03]  # Define period weights
-    initial_entropy_coeff = 0.001  # Start much lower than 0.02 or 0.01
+    if num_episodes > 20:
+        # First 20 episodes: focus only on morning peak
+        curriculum_periods = ["morning_peak"]
+        curriculum_weights = [1.0]
+    else:
+        curriculum_periods = training_periods
+        curriculum_weights = period_weights
+
+    initial_entropy_coeff = 0.005  # Start much lower than 0.02 or 0.01
     final_entropy_coeff = 0.0  # Decay all the way to zero.
-    decay_episodes = 50  # Force it to decay within the next 25 episodes.
+    decay_episodes = 25  # Force it to decay within the next 25 episodes.
 
     # Training loop
     for episode in range(1, num_episodes + 1):
         episode_start_time = time.time()
 
+        # --- EXPLORATION SCHEDULING (REMOVED) ---
+        # Using a fixed entropy coefficient defined in the agent constructor.
         current_entropy_coeff = agent.c2
 
-        max_total_steps = 7500
-
-        decay_progress = min(1.0, agent.global_step / max_total_steps)
-        current_entropy_coeff = initial_entropy_coeff * (
-            1.0 - decay_progress
-        )  # Linear decay to zero
-        agent.c2 = current_entropy_coeff
-        # agent.c2 = 0.0
-
         # Optional: Learning rate scheduling (cosine annealing)
-        # if episode % 20 == 0:  # Every 20 episodes
-        #     lr_decay = 0.95
-        #     for param_group in agent.actor_critic_opt.param_groups:
-        #         param_group["lr"] *= lr_decay
-        #         print(f"   📉 Learning rate decayed to {param_group['lr']:.2e}")
-        #
-
-        import math
-
-        initial_lr = 3e-5  # The low LR we set before
-        final_lr = 1e-6  # A very low final LR
-
-        # Cosine Annealing Schedule
-        # cosine_progress = min(1.0, agent.global_step / max_total_steps)
-        cosine_progress = episode / num_episodes
-
-        cosine_decay = 0.5 * (1 + math.cos(math.pi * cosine_progress))
-        current_lr = final_lr + (initial_lr - final_lr) * cosine_decay
-
-        # Apply this to the optimizer
-        for param_group in agent.actor_critic_opt.param_groups:
-            param_group["lr"] = current_lr
+        if episode % 20 == 0:  # Every 20 episodes
+            lr_decay = 0.95
+            for param_group in agent.actor_critic_opt.param_groups:
+                param_group["lr"] *= lr_decay
+                print(f"   📉 Learning rate decayed to {param_group['lr']:.2e}")
 
         # --- CURRICULUM LEARNING ---
         # Gradually introduce more complex training scenarios
-        if episode <= 30:
+        if episode <= 20:
             # Phase 1: Master morning peak only
             current_periods = ["morning_peak"]
             current_weights = [1.0]
-        elif episode <= 60:
+        elif episode <= 40:
             # Phase 2: Add afternoon peak
-            current_periods = ["afternoon_peak"]
-            current_weights = [1.0]
+            current_periods = ["morning_peak", "afternoon_peak"]
+            current_weights = [0.6, 0.4]
         else:
             # Phase 3: Full complexity
             current_periods = training_periods
@@ -1301,18 +1186,15 @@ def optimized_training_system(
         period = random.choices(current_periods, weights=current_weights, k=1)[0]
 
         # Create training environment
-        # env = create_training_environment(
-        #     period, training_duration_hours, baseline_departures, baseline_data
-        # )
-        #
-        env = create_full_day_training_env(baseline_data, baseline_departures)
+        env = create_training_environment(
+            period, training_duration_hours, baseline_departures, baseline_data
+        )
 
         print(f"\n📈 Episode {episode}/{num_episodes}")
 
         # Run training episode with proper PPO rollouts
         start_time = time.time()
-        # total_reward, episode_info = run_proper_ppo_training(agent, env, num_rollouts=2)
-        total_reward, episode_info = run_ppo_episode_batch(agent, env, num_episodes=1)
+        total_reward, episode_info = run_proper_ppo_training(agent, env, num_rollouts=2)
         episode_time = time.time() - start_time
 
         env.close()
@@ -1714,10 +1596,9 @@ def create_training_environment_with_config(
 
     periods = {
         "morning_peak": (7 * 3600, 9 * 3600),  # 7:00-9:00 AM (2 hours)
-        "afternoon_peak": (15 * 3600, 20 * 3600),  # 5:00-7:00 PM (2 hours)
-        "mid_day_off_peak": (10 * 3600, 15 * 3600),  # NEW: 11:00 AM - 1:00 PM
-        "early_morning": (0 * 3600, 5 * 3600),  # NEW: 5:00 AM - 7:00 AM
-        "off_peak_night": (19 * 3600, 24 * 3600),  # NEW: 10:00 PM - 12:00 AM
+        "afternoon_peak": (17 * 3600, 19 * 3600),  # 5:00-7:00 PM (2 hours)
+        "mid_afternoon": (14 * 3600, 16 * 3600),  # 2:00-4:00 PM (2 hours)
+        "random_peak": None,
     }
 
     if time_period == "random_peak":
@@ -1736,50 +1617,13 @@ def create_training_environment_with_config(
         sim_step_length=1.0,  # CHANGED from 10 for higher fidelity
         max_toll_value=5.0,
         max_toll_change=1,
-        enable_strategic_shifting=False,
-    )
-    return env
-
-
-def create_full_day_training_env(
-    baseline_data: Dict, baseline_departures: np.ndarray
-) -> SumoEnv:
-    """Creates a SUMO environment for a full 24-hour training episode."""
-    print("🌍 Creating a FULL 24-HOUR training environment...")
-
-    # For a full-day run, the baseline is the overall baseline
-    full_day_baseline_peak = np.max(baseline_departures)
-    full_day_baseline_variance = np.var(baseline_departures)
-    full_day_baseline_travel_time = (
-        np.mean(
-            [
-                t
-                for slot in baseline_data.get("avg_travel_times_per_slot", [])
-                for t in slot
-                if t > 0
-            ]
-        )
-        if baseline_data.get("avg_travel_times_per_slot")
-        else 304
     )
 
-    print("full day baseline travel time", full_day_baseline_travel_time)
+    # Apply custom environment configuration
+    if hasattr(env, "MINIMUM_TOLL_PRICE"):
+        env.MINIMUM_TOLL_PRICE = env_config.get("minimum_toll_price", 2.0)
+    env.max_toll_change = env_config.get("max_toll_change", 0.75)
 
-    env = SumoEnv(
-        sumo_cfg_file="ITS/workspace/M50_simulation.sumo.cfg",
-        toll_edge_ids=["48290550"],
-        sim_max_steps=86400,  # 24 hours in seconds
-        start_time_seconds=0,
-        time_slot_duration=900,  # 15-minute agent steps
-        sumo_gui=False,
-        sim_step_length=10.0,
-        # Use the full-day baselines for the reward function
-        baseline_peak=full_day_baseline_peak,
-        baseline_variance=full_day_baseline_variance,
-        baseline_travel_time=full_day_baseline_travel_time,
-        # Disable HGV shifting for a clean training signal
-        enable_strategic_shifting=False,
-    )
     return env
 
 
@@ -1847,7 +1691,7 @@ def run_quick_evaluation_with_config(
 
     while not done:
         with torch.no_grad():
-            obs_tensor = torch.FloatTensor(obs).unsqueeze(0).to(agent.device)
+            obs_tensor = torch.FloatTensor(obs).unsqueeze(0)
             action_tensor, _, _ = agent.actor_critic.act(obs_tensor)
             action = action_tensor.cpu().numpy().flatten()
 
