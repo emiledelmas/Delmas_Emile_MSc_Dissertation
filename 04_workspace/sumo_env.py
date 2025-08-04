@@ -184,7 +184,7 @@ class SumoEnv:
                 "share": 0.10,
                 "vtype": "PKW",
                 "logit_lambda": 1.0,
-                "max_response_fraction": 0.30,
+                "max_response_fraction": 0.20,
             },
             "business_stressed_driver": {
                 "vot": 30.20,
@@ -192,7 +192,7 @@ class SumoEnv:
                 "share": 0.20,
                 "vtype": "PKW",
                 "logit_lambda": 0.1,
-                "max_response_fraction": 0.30,  # Only 10% are attentive
+                "max_response_fraction": 0.10,  # Only 10% are attentive
             },
             "pragmatic_commuter": {
                 "vot": 10.28,
@@ -200,7 +200,7 @@ class SumoEnv:
                 "share": 0.17,
                 "vtype": "PKW",
                 "logit_lambda": 0.05,
-                "max_response_fraction": 0.35,  # 15% are attentive
+                "max_response_fraction": 0.15,  # 15% are attentive
             },
             "price_sensitive_other": {
                 "vot": 9.25,
@@ -208,7 +208,7 @@ class SumoEnv:
                 "share": 0.53,
                 "vtype": "PKW",
                 "logit_lambda": 0.05,
-                "max_response_fraction": 0.50,  # 20% are attentive and looking for deals
+                "max_response_fraction": 0.20,  # 20% are attentive and looking for deals
             },
         }
         self.recent_average_travel_time = baseline_travel_time
