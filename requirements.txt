@@ -1,0 +1,9 @@
+numpy
+matplotlib
+torch
+wandb
+tqdm
+gymnasium
+pandas
+seaborn
+sparklines
