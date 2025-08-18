@@ -177,10 +177,14 @@ class EnhancedTrainingDemo:
             with torch.no_grad():
                 obs_tensor = torch.tensor(obs, dtype=torch.float32).unsqueeze(0)
                 action, action_logprob, value = ppo_agent.actor_critic.act(obs_tensor)
+                action = action.cpu().numpy().flatten()
+                # Debug print for action
+                if step_count < 3:
+                    print(f"[DEBUG] PPO action: {action}")
 
             # Convert action to numpy for environment
             if ppo_agent.continous_action:
-                action = action.cpu().numpy().reshape(env.action_space.shape)
+                action = action.reshape(env.action_space.shape)
             else:
                 action = action.item()
 

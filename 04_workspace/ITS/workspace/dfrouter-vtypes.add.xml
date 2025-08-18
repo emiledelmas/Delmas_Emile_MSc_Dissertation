@@ -1,18 +1,18 @@
 <?xml version="1.0" encoding="UTF-8"?>
 
-<!-- generated on 2025-06-19 16:58:43 by Eclipse SUMO dfrouter Version 1.18.0
+<!-- generated on 2025-07-22 11:31:54 by Eclipse SUMO dfrouter Version 1.18.0
 <configuration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://sumo.dlr.de/xsd/dfrouterConfiguration.xsd">
 
     <input>
         <net-file value="M50network.net.xml"/>
-        <detector-files value="M50_detectors.det.xml"/>
-        <measure-files value="M50_Flows.csv"/>
+        <detector-files value="M50_detectors_dfrouter.det.xml"/>
+        <measure-files value="M50_Flows_eval_weekend.csv"/>
     </input>
 
     <output>
-        <routes-output value="M50_routes.rou.xml"/>
-        <detectors-poi-output value="M50_detectors.poi.xml"/>
-        <emitters-output value="M50_emitters.emi.xml"/>
+        <routes-output value="M50_weekend_routes.rou.xml"/>
+        <detectors-poi-output value="M50_weekend_detectors.poi.xml"/>
+        <emitters-output value="M50_weekend_emitters.emi.xml"/>
         <vtype value="true"/>
         <vtype-output value="dfrouter-vtypes.add.xml"/>
     </output>

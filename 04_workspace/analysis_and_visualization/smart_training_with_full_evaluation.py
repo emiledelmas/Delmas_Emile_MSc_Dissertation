@@ -106,6 +106,9 @@ def run_training_episode(agent: PPO, env: SumoEnv) -> Tuple[float, Dict]:
             obs_tensor = torch.FloatTensor(obs).unsqueeze(0)
             action_tensor, action_logprob, value = agent.actor_critic.act(obs_tensor)
             action = action_tensor.cpu().numpy().flatten()
+            # Debug print for action
+            if step_count < 3:
+                print(f"[DEBUG] PPO action: {action}")
 
         # Take step in environment
         next_obs, reward, terminated, truncated, info = env.step(action)

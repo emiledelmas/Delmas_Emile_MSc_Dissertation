@@ -184,7 +184,7 @@ def find_best_model():
 
         best_full_models.sort(key=extract_datetime, reverse=True)
         selected_model = best_full_models[0]
-        selected_model = "best_quick_model_episode_20_20250727_134837.pt"
+        selected_model = "best_quick_model_episode_50_20250729_212717.pt"
         print(f"🤖 Using best full model: {selected_model}")
         return os.path.join(model_dir, selected_model)
 
@@ -260,17 +260,35 @@ def create_full_evaluation_environment(
         f"   🚚 Using fixed baseline for plannable freight decisions: {plannable_freight_baseline_path}"
     )
 
+    # env = SumoEnv(
+    #     sumo_cfg_file=sumo_config_file,
+    #     toll_edge_ids=["106130759", "360361373", "48290550", "4414080#0", "4402297"],
+    #     sim_max_steps=86400,  # 24 hours
+    #     time_slot_duration=900,  # 15 minutes
+    #     sumo_gui=False,
+    #     seed=seed,
+    #     sim_step_length=1,
+    #     emitter_file_path=emitter_file_path,
+    #     plannable_freight_baseline_path=plannable_freight_baseline_path,  # Pass the fixed baseline
+    #     is_baseline_run=is_baseline,  # Ensure no strategic booking in baseline
+    #     enable_strategic_shifting=False,
+    # )
+
     env = SumoEnv(
         sumo_cfg_file=sumo_config_file,
-        toll_edge_ids=["106130759", "360361373", "48290550", "4414080#0", "4402297"],
-        sim_max_steps=86400,  # 24 hours
-        time_slot_duration=900,  # 15 minutes
+        toll_edge_ids=["48290550"],  # Only North edge
+        sim_max_steps=86400,
+        start_time_seconds=0,
+        time_slot_duration=900,
         sumo_gui=False,
         seed=seed,
-        sim_step_length=1,
+        sim_step_length=1.0,  # CHANGED from 10 for higher fidelity
+        max_toll_value=3.0,
+        max_toll_change=1,
         emitter_file_path=emitter_file_path,
-        plannable_freight_baseline_path=plannable_freight_baseline_path,  # Pass the fixed baseline
-        is_baseline_run=is_baseline,  # Ensure no strategic booking in baseline
+        enable_strategic_shifting=False,
+        plannable_freight_baseline_path=plannable_freight_baseline_path,
+        is_baseline_run=is_baseline,
     )
 
     return env

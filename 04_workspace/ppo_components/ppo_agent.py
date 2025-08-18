@@ -69,6 +69,8 @@ class PPO:
         self.eps_clip = eps_clip
         self.K_epochs = K_epochs
         self.max_training_iter = max_training_iter
+        self.actor_lr = actor_lr
+        self.critic_lr = critic_lr
 
         self.observation_space = observation_space
         self.action_space = action_space
@@ -118,6 +120,7 @@ class PPO:
             if self.continous_observation
             else observation_space.n,
             action_space.shape[0] if self.continous_action else action_space.n,
+            action_space, # NEW
             num_cells,
             self.continous_action,
             self.continous_observation,
@@ -152,6 +155,8 @@ class PPO:
         )
 
         self.device = device
+
+        self.use_wandb = use_wandb  # <--- FIX: ensure attribute exists
 
         if use_wandb:
             # Monitor weights and gradients - handle both shared and separate parameter cases
@@ -217,7 +222,7 @@ class PPO:
 
             self.global_step += 1
 
-            self.memory.push(self._last_obs, action, reward, value, action_logprob)
+            self.memory.push(self._last_obs, clipped_action, reward, value, action_logprob)
 
             self._last_obs = next_obs
 
@@ -385,6 +390,10 @@ class PPO:
         adv = torch.tensor(data["adv"], dtype=torch.float32, device=self.device)
         logp = torch.tensor(data["logp"], dtype=torch.float32, device=self.device)
 
+        # --- REMOVED DOUBLE NORMALIZATION ---
+        # Advantages are already normalized in the buffer's get_all() method
+        # Don't normalize again here to avoid double normalization
+
         num_samples = len(data["obs"])
         if num_samples == 0:
             print("Warning: PPO update called with no data.")
@@ -410,10 +419,22 @@ class PPO:
 
                 self.actor_critic_opt.zero_grad()
                 loss.backward()
-                nn.utils.clip_grad_norm_(
+                # --- FIX: Apply gradient clipping using the configured max_grad_norm ---
+                torch.nn.utils.clip_grad_norm_(
                     self.actor_critic.parameters(), self.max_grad_norm
                 )
                 self.actor_critic_opt.step()
+
+                if self.cal_total_loss and self.use_wandb:
+                    wandb.log({
+                        "policy_loss": self._last_losses["actor_loss"],
+                        "value_loss": self._last_losses["critic_loss"],
+                        "entropy": self._last_losses["entropy_loss"],
+                        "total_loss": self._last_losses["total_loss"],
+                        "kl_divergence": self._last_losses["kl_div"],
+                        "training_step": self.global_step
+                    })
+                self.global_step += 1
 
                 if self.early_stop:
                     if self.kl_div > self.kl_threshold:

@@ -115,6 +115,7 @@ class Actor_Critic_net(nn.Module):
         self,
         obs_dim,
         act_dim,
+        action_space, # NEW
         hidden_dim,
         continous_action,
         continous_observation,
@@ -123,6 +124,8 @@ class Actor_Critic_net(nn.Module):
         layer_num=3,
     ):
         super(Actor_Critic_net, self).__init__()
+
+        self.action_space = action_space # NEW
 
         self.parameters_hardshare = parameters_hardshare
         self.continous_action = continous_action
@@ -140,7 +143,9 @@ class Actor_Critic_net(nn.Module):
                 input_dim = hidden_dim
 
             self.shared_network = nn.Sequential(*layers)
+            # --- NEW: Initialize actor head with small weights for stability ---
             self.actor_head = layer_init(nn.Linear(hidden_dim, act_dim), std=0.01)
+            # Initialize critic head with larger weights
             self.critic_head = layer_init(nn.Linear(hidden_dim, 1), std=1.0)
 
             if self.continous_action:
@@ -190,8 +195,13 @@ class Actor_Critic_net(nn.Module):
             dist = Categorical(log_probs)
 
         action = dist.sample()
+
+        # --- NEW: Scale and clip the action to the environment's action space ---
         if self.continous_action:
             action_logprob = dist.log_prob(action).sum(axis=-1)
+            action = torch.tanh(action) # Squash to [-1, 1]
+            # Scale to the action space
+            action = action * torch.tensor(self.action_space.high, device=action.device)
         else:
             action_logprob = dist.log_prob(action)
 

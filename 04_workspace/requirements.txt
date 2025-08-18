@@ -6,3 +6,4 @@ tqdm
 gymnasium
 pandas
 seaborn
+sparklines

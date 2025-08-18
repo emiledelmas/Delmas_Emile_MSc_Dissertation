@@ -963,29 +963,27 @@ class SumoEnv:
                         self.travel_times_per_slot[start_slot_idx].append(travel_time)
                         self.all_travel_times.append(travel_time)
 
-                # --- REVENUE CALCULATION (CORRECTED LOGIC) ---
-                if departed_ids and 0 <= current_slot_idx < len(
-                    self.current_toll_profile
-                ):
-                    step_revenue = 0
-                    agent_toll_price = self.current_toll_profile[current_slot_idx]
+            # --- REVENUE CALCULATION (CORRECTED LOGIC) ---
+            if departed_ids and 0 <= current_slot_idx < len(self.current_toll_profile):
+                step_revenue = 0
+                agent_toll_price = self.current_toll_profile[current_slot_idx]
 
-                    for veh_id in departed_ids:
-                        vehicle_data = self.vehicle_queue.get(veh_id)
-                        if vehicle_data and vehicle_data.get("is_tollable", False):
-                            # --- THIS IS THE FIX ---
-                            # First, get the booked_toll value.
-                            toll_to_apply = vehicle_data.get("booked_toll")
+                for veh_id in departed_ids:
+                    vehicle_data = self.vehicle_queue.get(veh_id)
+                    if vehicle_data and vehicle_data.get("is_tollable", False):
+                        # --- THIS IS THE FIX ---
+                        # First, get the booked_toll value.
+                        toll_to_apply = vehicle_data.get("booked_toll")
 
-                            # If it's None (i.e., for any non-plannable-freight vehicle),
-                            # then fall back to the agent's dynamic toll price.
-                            if toll_to_apply is None:
-                                toll_to_apply = agent_toll_price
+                        # If it's None (i.e., for any non-plannable-freight vehicle),
+                        # then fall back to the agent's dynamic toll price.
+                        if toll_to_apply is None:
+                            toll_to_apply = agent_toll_price
 
-                            step_revenue += toll_to_apply
+                        step_revenue += toll_to_apply
 
-                    if step_revenue > 0:
-                        self.step_revenue_log.append((step_revenue, current_slot_idx))
+                if step_revenue > 0:
+                    self.step_revenue_log.append((step_revenue, current_slot_idx))
 
     def step(self, action):
         """
@@ -1127,11 +1125,7 @@ class SumoEnv:
 
     def _shift_vehicles_based_on_tolls(self, toll_values, current_slot_idx):
         """
-        Shifts drivers using the "Damped Logit" model to ensure small,
-        controllable shifts compatible with a pre-trained agent.
-        1. Calculates ideal shift probability using the pure Logit model.
-        2. Dampens this probability by a "max_response_fraction" that represents
-           real-world behavioral inertia and limited attention.
+        Shifts drivers using the "Damped Logit" model and logs the decision-making process.
         """
         if current_slot_idx >= self.num_time_slots - 1:
             return
@@ -1139,8 +1133,12 @@ class SumoEnv:
         current_toll = toll_values[current_slot_idx]
         next_slot_toll = toll_values[current_slot_idx + 1]
 
+        # Only consider shifting if there's a potential saving
         if current_toll <= next_slot_toll:
             return
+
+        # --- FIX 1: DEFINE TOLL DIFFERENCE ONCE, OUTSIDE THE LOOP ---
+        toll_difference = current_toll - next_slot_toll
 
         slot_start_time = self.start_time_seconds + (
             current_slot_idx * self.time_slot_duration
@@ -1148,7 +1146,6 @@ class SumoEnv:
         slot_end_time = slot_start_time + self.time_slot_duration
 
         eligible_by_persona = defaultdict(list)
-        # ... (code to populate eligible_by_persona is the same)
         vehicles_in_scope = list(self.vehicles_to_emit)
         for veh_id in vehicles_in_scope:
             if veh_id not in self.vehicle_queue:
@@ -1164,7 +1161,6 @@ class SumoEnv:
         if not any(eligible_by_persona.values()):
             return
 
-        # Use the requested travel time beliefs
         tt_current = self.recent_average_travel_time
         tt_daily_average = self.baseline_travel_time
         total_shifted_this_slot = 0
@@ -1179,29 +1175,48 @@ class SumoEnv:
             logit_lambda = persona_params.get("logit_lambda", 0.05)
             max_response_fraction = persona_params.get("max_response_fraction", 0.0)
 
-            # Calculate Net Utility Gain including travel time expectations
             utility_stay = self._calculate_utility(tt_current, current_toll, vot)
             utility_shift = self._calculate_utility(
                 tt_daily_average, next_slot_toll, vot, schedule_penalty
             )
             net_utility_gain = utility_shift - utility_stay
-
-            # 1. Calculate the ideal shift probability for an "attentive" driver
             ideal_shift_prob = 1.0 / (1.0 + np.exp(-logit_lambda * net_utility_gain))
-
-            # 2. Dampen the result to get the final, realistic shift proportion
-            # This is the key step to prevent large shifts
             final_shift_proportion = ideal_shift_prob * max_response_fraction
-
-            # 3. Calculate the number of vehicles to shift
             num_to_shift = int(len(vehicle_ids) * final_shift_proportion)
+
+            # --- FIX 2: ADD DETAILED DEBUG LOGGING ---
+            # This will show you exactly why the shift amount is what it is.
+            print(
+                f"[SHIFT-DEBUG] Slot {current_slot_idx} | Persona: {persona_name:<25} | "
+                f"Eligible: {len(vehicle_ids):<4} | "
+                f"Toll Diff: €{toll_difference:<4.2f} | "
+                f"Utility Gain: {net_utility_gain:<6.2f} | "
+                f"Shift Prop: {final_shift_proportion:.4f} | "
+                f"--> Num to Shift: {num_to_shift}"
+            )
+
+            # Append the full data for later analysis
+            self.persona_decision_log.append(
+                {
+                    "slot_idx": current_slot_idx,
+                    "persona": persona_name,
+                    "current_toll": current_toll,
+                    "next_slot_toll": next_slot_toll,
+                    "toll_increase": toll_difference,
+                    "net_utility_gain": net_utility_gain,
+                    "ideal_shift_prob": ideal_shift_prob,
+                    "final_shift_proportion": final_shift_proportion,
+                    "num_eligible": len(vehicle_ids),
+                    "num_shifted": num_to_shift,
+                    "shifted": num_to_shift > 0,
+                }
+            )
 
             if num_to_shift > 0:
                 vehicles_to_shift = random.sample(vehicle_ids, num_to_shift)
                 for veh_id in vehicles_to_shift:
                     self.vehicle_queue[veh_id]["depart"] += self.time_slot_duration
                     self.vehicle_queue[veh_id]["has_shifted"] = True
-
                 total_shifted_this_slot += num_to_shift
 
         if total_shifted_this_slot > 0:
@@ -1451,9 +1466,9 @@ class SumoEnv:
                     "arrivalPos": v_xml.attrib.get("arrivalPos", "max"),
                     "persona": persona_name,
                     "has_shifted": False,
-                    # "is_in_initial_scope": self.start_time_seconds
-                    # <= depart_time
-                    # < sim_end_time,
+                    "is_in_initial_scope": self.start_time_seconds
+                    <= depart_time
+                    < sim_end_time,
                     "is_tollable": self._route_cache.get(
                         route_id, False
                     ),  # Tag at creation

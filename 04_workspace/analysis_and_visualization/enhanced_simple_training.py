@@ -368,8 +368,11 @@ def enhanced_fast_training(
             with torch.no_grad():
                 obs_tensor = torch.FloatTensor(obs).unsqueeze(0)
                 action_tensor, action_logprob, value = ppo_agent.actor_critic.act(obs_tensor)
+                action = action_tensor.cpu().numpy().flatten()
+                # Debug print for action
+                if step_count < 3:
+                    print(f"[DEBUG] PPO action: {action}")
 
-            action = action_tensor.detach().cpu().numpy().flatten() if ppo_agent.continous_action else action_tensor.item()
             next_obs, reward, terminated, truncated, info = env.step(action)
             done = terminated or truncated
 

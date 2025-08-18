@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<!-- generated on 2025-07-20 23:25:12 by Eclipse SUMO dfrouter Version 1.18.0
+<configuration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://sumo.dlr.de/xsd/dfrouterConfiguration.xsd">
+
+    <input>
+        <net-file value="M50network.net.xml"/>
+        <detector-files value="M50_detectors_dfrouter.det.xml"/>
+        <measure-files value="/tmp/m50_flows_dfrouter_fixed.csv"/>
+    </input>
+
+    <output>
+        <routes-output value="M50_new_baseline_routes.rou.xml"/>
+        <detectors-poi-output value="M50_new_baseline_detectors.poi.xml"/>
+        <emitters-output value="M50_new_baseline_emitters.emi.xml"/>
+        <vtype value="true"/>
+        <vtype-output value="dfrouter-vtypes.add.xml"/>
+    </output>
+
+    <processing>
+        <keep-unfinished-routes value="False"/>
+        <time-factor value="1"/>
+        <time-step value="300"/>
+    </processing>
+
+    <defaults>
+        <departlane value="best"/>
+        <departpos value="random_free"/>
+        <departspeed value="max"/>
+        <arrivalpos value="max"/>
+    </defaults>
+
+</configuration>
+-->
+
+<routes xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://sumo.dlr.de/xsd/routes_file.xsd">
+
+    <route id="106130759_to_48290550" edges="106130759 106130759.791 106130759.1186 106130759.1630 106130759.1868 106130759.2098 106130759.2437 106130759-AddedOffRampEdge 4402297 61047111-AddedOnRampEdge 61047111 61047111.165 48290550"/>
+    <route id="106130759_to_621521116#0" edges="106130759 106130759.791 106130759.1186 106130759.1630 106130759.1868 106130759.2098 106130759.2437 106130759-AddedOffRampEdge 16403446 16808971 16403444#1 621521116#0"/>
+    <route id="106130759_to_491989399#1-AddedOnRampEdge.925" edges="106130759 106130759.791 106130759.1186 106130759.1630 106130759.1868 106130759.2098 106130759.2437 106130759-AddedOffRampEdge 16403446 54121078 48290551#1 128189136 491989399#0 491989399#1-AddedOnRampEdge 491989399#1-AddedOnRampEdge.533 491989399#1-AddedOnRampEdge.925"/>
+
+    <route id="gneE12_to_gneE12" edges="gneE12"/>
+
+    <route id="48516117_to_621521116#0" edges="48516117 48516117.389 48516115 146909950#0 146909950#1 155345296#0 155345296#1 4402237 4074534 16403444#0 16403444#1 621521116#0"/>
+    <route id="48516117_to_48290550" edges="48516117 48516117.389 48516115 146909950#0 71325123 492226827 17516648 332655578 61047111-AddedOnRampEdge 61047111 61047111.165 48290550"/>
+    <route id="48516117_to_gneE12" edges="48516117 48516117.389 48516115 146909950#0 146909950#1 71324924 4414080#1-AddedOnRampEdge 4414080#1-AddedOnRampEdge.343 4414080#1-AddedOnRampEdge.675 gneE2 gneE3 gneE4 gneE6 gneE7 gneE10 gneE11 gneE12"/>
+
+    <route id="360361373.2643_to_621521116#0" edges="360361373.2643 360361373-AddedOffRampEdge 4414080#0 492226831 18702678 18702682 18702680 155345296#1 4402237 4074534 16403444#0 16403444#1 621521116#0"/>
+    <route id="360361373.2643_to_491989399#1-AddedOnRampEdge.925" edges="360361373.2643 360361373-AddedOffRampEdge 4414080#0 492226831 54121079 492226824 491989399#1-AddedOnRampEdge 491989399#1-AddedOnRampEdge.533 491989399#1-AddedOnRampEdge.925"/>
+    <route id="360361373.2643_to_gneE12" edges="360361373.2643 360361373-AddedOffRampEdge 4414080#0 4414080#0.187 4414080#0.756 4414080#0.756.47 4414080#1-AddedOnRampEdge 4414080#1-AddedOnRampEdge.343 4414080#1-AddedOnRampEdge.675 gneE2 gneE3 gneE4 gneE6 gneE7 gneE10 gneE11 gneE12"/>
+
+    <route id="48290550_to_615002705#1" edges="48290550 48290550.745 48290550.1176 48290550.1480 48290550.1878 48290550.2391 48290550.2904 48290550.3266 48290550-AddedOffRampEdge 429432524 11955830 29038677 615002705#0 615002705#1"/>
+    <route id="48290550_to_428960734" edges="48290550 48290550.745 48290550.1176 48290550.1480 48290550.1878 48290550.2391 48290550.2904 48290550.3266 48290550-AddedOffRampEdge 429432524 11955830 429432526 11955831 28458828 429432925 75266091 429432523 28458895 428960735 428960734"/>
+    <route id="48290550_to_345616204#1.655" edges="48290550 48290550.745 48290550.1176 48290550.1480 48290550.1878 48290550.2391 48290550.2904 48290550.3266 48290550-AddedOffRampEdge gneE0 328393125-AddedOnRampEdge 328393125 345616204#1-AddedOnRampEdge 345616204#1 345616204#1.334 345616204#1.655"/>
+
+    <route id="293596618#1-AddedOffRampEdge_to_615002705#1" edges="293596618#1-AddedOffRampEdge 261187938 261187938-AddedOffRampEdge 75266085 208416643 4404096 615002705#0 615002705#1"/>
+    <route id="293596618#1-AddedOffRampEdge_to_345616204#1.655" edges="293596618#1-AddedOffRampEdge 261187938 261187938-AddedOffRampEdge 22941414 431199180 51744449#0 51744449#1 11994462-AddedOnRampEdge 11994462 41517592 328393125-AddedOnRampEdge 328393125 345616204#1-AddedOnRampEdge 345616204#1 345616204#1.334 345616204#1.655"/>
+    <route id="293596618#1-AddedOffRampEdge_to_360361373.2643" edges="293596618#1-AddedOffRampEdge 261187938 261187938-AddedOffRampEdge 22941414 431199180 54121214 22941416#0 22941416#1 360361373-AddedOnRampEdge 360361373 360361373.463 360361373.981 360361373.1498 360361373.1899 360361373.2215 360361373.2643"/>
+
+    <route id="428960734_to_428960734" edges="428960734"/>
+
+
+</routes>
